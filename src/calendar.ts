@@ -15,6 +15,8 @@ export interface CalendarOptions {
   activeDate?: string | null;
   /** 点击某天的回调 */
   onPickDate: (date: string) => void;
+  /** Memoria+：每天有多少个「到期任务」，用于角标与可点击判断 */
+  dueCounts?: Map<string, number>;
   /** 当前显示月份变化时通知外层，避免父级重渲染后回到本月 */
   onMonthChange?: (year: number, month: number) => void;
 }
@@ -106,23 +108,32 @@ export function renderCalendar(
       const d = new Date(year, month, day);
       const key = fmtDate(d);
       const count = dayMap.get(key) ?? 0;
+      const due = options.dueCounts?.get(key) ?? 0;
       const cell = grid.createDiv({
         cls:
           "memoria-cal-cell" +
           (count > 0 ? " has-memo" : "") +
+          (due > 0 ? " has-due" : "") +
           (key === todayStr ? " is-today" : "") +
           (key === activeDate ? " is-active" : ""),
       });
-      cell.setAttr("title", count > 0 ? t("calendar.dayCount", { date: key, n: count }) : key);
+      const tips = [key];
+      if (count > 0) tips.push(t("calendar.dayCount", { date: key, n: count }));
+      if (due > 0) tips.push(`${t("agenda.dueThatDay")} ${due}`);
+      cell.setAttr("title", tips.join(" · "));
       cell.createDiv({ cls: "memoria-cal-num", text: String(day) });
-      // 活跃度指示点
-      if (count > 0) {
-        const dot = cell.createDiv({ cls: "memoria-cal-dot" });
-        const level =
-          count < 2 ? 1 : count < 4 ? 2 : count < 7 ? 3 : 4;
-        dot.addClass(`level-${level}`);
+      // 底部指示点行：活跃度圆点 + 到期任务圆点（不压日期）
+      if (count > 0 || due > 0) {
+        const marks = cell.createDiv({ cls: "memoria-cal-marks" });
+        if (count > 0) {
+          const dot = marks.createDiv({ cls: "memoria-cal-dot" });
+          const level =
+            count < 2 ? 1 : count < 4 ? 2 : count < 7 ? 3 : 4;
+          dot.addClass(`level-${level}`);
+        }
+        if (due > 0) marks.createDiv({ cls: "memoria-cal-due-dot" });
       }
-      if (count > 0 || key === todayStr) {
+      if (count > 0 || due > 0 || key === todayStr) {
         cell.addEventListener("click", () => {
           activeDate = activeDate === key ? null : key;
           options.onPickDate(key);

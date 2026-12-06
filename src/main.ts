@@ -16,7 +16,14 @@ import {
   VIEW_TYPE_MEMORIA_YEAR,
 } from "./types";
 import { MemoStore } from "./store";
+import { BoardStore, INBOX_BOARD_PATH } from "./boards";
+import { MemoriaBoardView, VIEW_TYPE_MEMORIA_BOARD, openBoardPicker } from "./boardview";
 import { renderMemo } from "./parser";
+import {
+  parseTasks,
+  reminderOffsetMinutes,
+  stripTaskMarkers,
+} from "./tasks";
 import { MemoriaView } from "./view";
 import { MemoriaSettingTab } from "./settings";
 import { StatsView } from "./stats";
@@ -27,6 +34,7 @@ import { createMainLeaf, openMemoriaView } from "./workspace";
 export default class MemoriaPlugin extends Plugin {
   settings!: MemoriaSettings;
   store!: MemoStore;
+  boards!: BoardStore;
   private unloaded = false;
 
   async onload(): Promise<void> {
@@ -37,11 +45,16 @@ export default class MemoriaPlugin extends Plugin {
     initLocale(this.settings.language);
 
     this.store = new MemoStore(this.app, this.settings);
+    this.boards = new BoardStore(this.app, this.settings.folder);
 
     // 注册视图
     this.registerView(
       VIEW_TYPE_MEMORIA,
       (leaf: WorkspaceLeaf) => new MemoriaView(leaf, this.store, this.settings, this)
+    );
+    this.registerView(
+      VIEW_TYPE_MEMORIA_BOARD,
+      (leaf: WorkspaceLeaf) => new MemoriaBoardView(leaf, this.boards, this.store, "")
     );
     this.registerView(
       VIEW_TYPE_MEMORIA_STATS,
@@ -64,6 +77,21 @@ export default class MemoriaPlugin extends Plugin {
       callback: () => {
         void this.activateView();
       },
+    });
+
+    // Memoria+：看板入口（默认打开与 Memoria 联动的收件箱）
+    this.addRibbonIcon("square-kanban", "Memoria 看板", () => {
+      void this.activateBoardView(INBOX_BOARD_PATH);
+    });
+    this.addCommand({
+      id: "open-memoria-board",
+      name: "打开 Memoria 默认看板",
+      callback: () => void this.activateBoardView(INBOX_BOARD_PATH),
+    });
+    this.addCommand({
+      id: "pick-memoria-board",
+      name: "选择 Memoria 看板",
+      callback: () => this.pickBoard(),
     });
 
     this.addCommand({
@@ -108,10 +136,15 @@ export default class MemoriaPlugin extends Plugin {
       }
     );
 
+    // Memoria+：到期提醒。30 秒轮询一次；只在 Obsidian 开着的时候能弹通知。
+    this.registerInterval(
+      window.setInterval(() => this.checkDueReminders(), 30 * 1000)
+    );
+    window.setTimeout(() => this.checkDueReminders(), 6000);
+
     // 文件变化监听
     this.registerEvent(
-      this.app.vault.on("modify", (f) => {
-        if (f instanceof TFile && this.store.isInFolder(f)) {
+      this.app.vault.on("modify", (f) => {        if (f instanceof TFile && this.store.isInFolder(f)) {
           void this.store.reloadFile(f).catch((err: unknown) => {
             console.error("[Memoria] Failed to reload modified note:", err);
           });
@@ -145,6 +178,16 @@ export default class MemoriaPlugin extends Plugin {
       })
     );
 
+    // Memoria+：看板文件变动时刷新缓存（看板视图自己订阅刷新）
+    const refreshBoard = (f: unknown) => {
+      if (f instanceof TFile && this.boards.isBoardPath(f.path)) {
+        void this.boards.refresh();
+      }
+    };
+    this.registerEvent(this.app.vault.on("modify", refreshBoard));
+    this.registerEvent(this.app.vault.on("create", refreshBoard));
+    this.registerEvent(this.app.vault.on("delete", refreshBoard));
+
     this.addSettingTab(new MemoriaSettingTab(this.app, this));
 
     this.app.workspace.onLayoutReady(() => {
@@ -152,6 +195,9 @@ export default class MemoriaPlugin extends Plugin {
       // One Markdown-only scan also populates restored statistics/calendar views.
       void this.store.reloadAll().catch((err: unknown) => {
         console.error("[Memoria] Failed to load notes after startup:", err);
+      });
+      void this.boards.refresh().catch((err: unknown) => {
+        console.error("[Memoria] Failed to load boards after startup:", err);
       });
       if (!this.settings.openOnStartup) return;
       void this.activateView().catch((err: unknown) => {
@@ -189,8 +235,124 @@ export default class MemoriaPlugin extends Plugin {
     return `obsidian://memoria-capture?vault=${vault}&content=`;
   }
 
+  /** Memoria+：已经弹过提醒的任务（key 里带日期，第二天会重新提醒） */
+  private firedReminders = new Set<string>();
+
+  /** Memoria+：检查到期提醒，命中就弹 Notice（每 30 秒一次） */
+  private checkDueReminders(): void {
+    const memos = this.store.getAll();
+    const tasks = [
+      ...memos.flatMap((memo) => parseTasks(memo)),
+      // Memoria+：看板里的任务卡也要提醒
+      ...this.boards.allTasks(),
+    ];
+    if (!tasks.length) return;
+    const now = new Date();
+    const minute = 60 * 1000;
+    for (const task of tasks) {
+      if (task.checked || !task.due || !task.reminder) continue;
+      const time = task.dueTime ?? "09:00";
+      const [y, m, d] = task.due.split("-").map(Number);
+      const [hh, mm] = time.split(":").map(Number);
+      const dueAt = new Date(y, m - 1, d, hh, mm, 0, 0).getTime();
+      const remindAt = dueAt - reminderOffsetMinutes(task.reminder) * minute;
+      const diff = now.getTime() - remindAt;
+      // 命中窗口：到点后 10 分钟内
+      if (diff < 0 || diff > 10 * minute) continue;
+      const key = `${task.memo.file}|${task.rawText}|${task.due}|${time}`;
+      if (this.firedReminders.has(key)) continue;
+      this.firedReminders.add(key);
+      this.sendReminderNotification(
+        "🔔 Memoria 提醒",
+        `${stripTaskMarkers(task.rawText)} · ${task.due} ${time}`
+      );
+    }
+  }
+
+  /**
+   * 发系统级通知（Windows / macOS 原生 Toast）。
+   * - 优先用 HTML5 Notification（Electron 会转成系统通知，窗口最小化也能看到）
+   * - 浏览器/系统不支持或被拒绝时，退回应用内 Notice
+   */
+  private sendReminderNotification(title: string, body: string): void {
+    // Obsidian 在前台：应用内 Notice 就够，不重复弹系统横幅
+    const focused =
+      typeof document !== "undefined" && typeof document.hasFocus === "function"
+        ? document.hasFocus()
+        : true;
+    if (!focused) {
+      try {
+        if (typeof window !== "undefined" && "Notification" in window) {
+          const perm = Notification.permission;
+          if (perm === "default") {
+            void Notification.requestPermission();
+          }
+          if (perm !== "denied") {
+            // 注意：Electron 的 Notification 对 tag 里的 | 等字符会抛错，这里不传 tag
+            const n = new Notification(title, {
+              body,
+              silent: false,
+            } as NotificationOptions);
+          n.onshow = () => {
+            (window as unknown as Record<string, unknown>).__memoriaLastNativeNotify = {
+              at: Date.now(),
+              body,
+            };
+          };
+          n.onclick = () => {
+            window.focus();
+            n.close();
+          };
+          return;
+        }
+      }
+      } catch (e) {
+        // 落回应用内通知
+      }
+    }
+    new Notice(`${title} ${body}`, 10000);
+  }
+
   async activateView(): Promise<void> {
     await openMemoriaView(this.app, this.settings);
+  }
+
+  /** 打开看板选择器；选中后在新标签页打开 */
+  pickBoard(): void {
+    openBoardPicker(this.app, this.boards, (path) => {
+      void this.activateBoardView(path);
+    });
+  }
+
+  async activateBoardView(boardPath: string): Promise<void> {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_MEMORIA_BOARD);
+    // 同一块看板已经开着就直接聚焦，避免开出重复标签页
+    const existing = leaves.find(
+      (leaf) => (leaf.view as MemoriaBoardView).boardPath === boardPath
+    );
+    if (existing) {
+      this.app.workspace.setActiveLeaf(existing, { focus: true });
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    // 空看板页（例如重启后没恢复出路径）直接复用
+    const blank = leaves.find((leaf) => !(leaf.view as MemoriaBoardView).boardPath);
+    if (blank) {
+      await blank.setViewState({
+        type: VIEW_TYPE_MEMORIA_BOARD,
+        active: true,
+        state: { boardPath },
+      });
+      await this.app.workspace.revealLeaf(blank);
+      return;
+    }
+    const leaf = createMainLeaf(this.app);
+    await leaf.setViewState({
+      type: VIEW_TYPE_MEMORIA_BOARD,
+      active: true,
+      state: { boardPath },
+    });
+    await this.app.workspace.revealLeaf(leaf);
   }
 
   private async activateCaptureView(): Promise<void> {

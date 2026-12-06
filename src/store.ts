@@ -13,6 +13,11 @@ import {
   fmtWeekday,
 } from "./parser";
 import { t } from "./i18n";
+import {
+  nextOccurrenceDate,
+  setRawDue,
+  taskMeta,
+} from "./tasks";
 
 export class MemoStore {
   private memos: Memo[] = [];
@@ -143,6 +148,8 @@ export class MemoStore {
     const folder = normalizePath(this.settings.folder);
     // v1.1.9: _trash.md 等"_"前缀文件不算入正常笔记扫描范围
     if (file.name.startsWith("_")) return false;
+    // Memoria+：看板文件由 BoardStore 管理，不当作闪念笔记扫描
+    if (file.path.startsWith(`${folder}/Boards/`)) return false;
     return file.path.startsWith(`${folder}/`);
   }
 
@@ -195,6 +202,155 @@ export class MemoStore {
 
     const rendered = renderMemo(memo.time, newContent).split("\n");
     lines.splice(s, e - s + 1, ...rendered);
+    await this.app.vault.modify(file, lines.join("\n"));
+    await this.reloadFile(file);
+  }
+
+  /** Memoria+：修改某条任务的正文（保留复选框状态，重写整行任务标记） */
+  async updateTask(
+    memo: Memo,
+    oldRawText: string,
+    newRawText: string,
+    body?: string[],
+    checked?: boolean
+  ): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
+    if (!file) throw new Error(t("error.originNotFound"));
+    const raw = await this.app.vault.read(file);
+    const located = this.locateMemo(memo, raw);
+    const lines = raw.split(/\r?\n/);
+    const lineRe = /^(\s*[-*+]\s+\[)( |x|X)(\]\s+)(.*)$/;
+    const timeRe = /^\s*-\s+\d{1,2}:\d{2}\s*$/;
+    let target = -1;
+    for (let i = located.range[0]; i <= located.range[1]; i++) {
+      const m = lines[i]?.match(lineRe);
+      if (!m) continue;
+      if (m[4] === oldRawText || m[4].trim() === oldRawText.trim()) {
+        target = i;
+        break;
+      }
+    }
+    if (target < 0) throw new Error(t("error.fileChanged"));
+    const m = lines[target].match(lineRe)!;
+    const marker = checked === undefined ? m[2] : checked ? "x" : " ";
+    lines[target] = m[1] + marker + m[3] + newRawText;
+
+    if (body !== undefined) {
+      const taskIndent = (lines[target].match(/^(\s*)/)?.[1] ?? "").length;
+      let bodyEnd = target + 1;
+      while (bodyEnd < lines.length) {
+        const line = lines[bodyEnd];
+        if (!line.trim()) break;
+        if (lineRe.test(line) || timeRe.test(line) || /^#{1,6}\s/.test(line)) break;
+        const lineIndent = line.match(/^(\s*)/)?.[1].length ?? 0;
+        if (lineIndent <= taskIndent) break;
+        bodyEnd++;
+      }
+      lines.splice(target + 1, bodyEnd - target - 1);
+      const bodyIndent = " ".repeat(taskIndent + 2);
+      const cleanBody = body
+        .map((line) => line.replace(/\s+$/, ""))
+        .filter((line) => line.trim().length > 0);
+      if (cleanBody.length) {
+        lines.splice(target + 1, 0, ...cleanBody.map((line) => `${bodyIndent}${line}`));
+      }
+    }
+
+    await this.app.vault.modify(file, lines.join("\n"));
+    await this.reloadFile(file);
+  }
+
+  /** Memoria+：删除某条任务所在的整行 */
+  async deleteTask(memo: Memo, taskRawText: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
+    if (!file) throw new Error(t("error.originNotFound"));
+    const raw = await this.app.vault.read(file);
+    const located = this.locateMemo(memo, raw);
+    const lines = raw.split(/\r?\n/);
+    const lineRe = /^(\s*[-*+]\s+\[)( |x|X)(\]\s+)(.*)$/;
+    let target = -1;
+    for (let i = located.range[0]; i <= located.range[1]; i++) {
+      const m = lines[i]?.match(lineRe);
+      if (!m) continue;
+      if (m[4] === taskRawText || m[4].trim() === taskRawText.trim()) {
+        target = i;
+        break;
+      }
+    }
+    if (target < 0) throw new Error(t("error.fileChanged"));
+    const targetIndent = (lines[target].match(/^(\s*)/)?.[1] ?? "").length;
+    const timeRe = /^\s*-\s+\d{1,2}:\d{2}\s*$/;
+    let bodyEnd = target + 1;
+    while (bodyEnd < lines.length) {
+      const line = lines[bodyEnd];
+      if (!line.trim()) break;
+      if (lineRe.test(line) || timeRe.test(line) || /^#{1,6}\s/.test(line)) break;
+      const lineIndent = line.match(/^(\s*)/)?.[1].length ?? 0;
+      if (lineIndent <= targetIndent) break;
+      bodyEnd++;
+    }
+    lines.splice(target, bodyEnd - target);
+    // 如果这条 memo 只剩时间戳、没有其它正文，连时间戳一起收掉
+    const start = located.range[0];
+    if (timeRe.test(lines[start] ?? "")) {
+      let hasBody = false;
+      for (let i = start + 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim()) continue;
+        if (timeRe.test(line) || /^#{1,6}\s/.test(line)) break;
+        hasBody = true;
+        break;
+      }
+      if (!hasBody) {
+        lines.splice(start, 1);
+        if (start > 0 && !lines[start - 1]?.trim() && !lines[start]?.trim()) {
+          lines.splice(start, 1);
+        }
+      }
+    }
+    await this.app.vault.modify(file, lines.join("\n"));
+    await this.reloadFile(file);
+  }
+
+  /** 勾选 / 取消勾选 memo 内某条任务。
+   *   不依赖行号偏移（正文行与文件行不是一一对应），而是在 memo 区间内
+   *   按「复选框 + 任务原文」重新搜索定位，命中第一条即改。 */
+  async setTaskChecked(
+    memo: Memo,
+    taskRawText: string,
+    checked: boolean
+  ): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
+    if (!file) throw new Error(t("error.originNotFound"));
+    const raw = await this.app.vault.read(file);
+    const located = this.locateMemo(memo, raw);
+    const lines = raw.split(/\r?\n/);
+    const lineRe = /^(\s*[-*+]\s+\[)( |x|X)(\]\s+)(.*)$/;
+    let target = -1;
+    for (let i = located.range[0]; i <= located.range[1]; i++) {
+      const m = lines[i]?.match(lineRe);
+      if (!m) continue;
+      if (m[4] === taskRawText || m[4].trim() === taskRawText.trim()) {
+        target = i;
+        break;
+      }
+    }
+    if (target < 0) throw new Error(t("error.fileChanged"));
+    const m = lines[target].match(lineRe)!;
+    lines[target] = m[1] + (checked ? "x" : " ") + m[3] + m[4];
+    // Memoria+：勾掉重复任务时，自动补一条下一次的（放在下面一行）
+    if (checked) {
+      const meta = taskMeta(m[4]);
+      if (meta.due && meta.repeat) {
+        const nextDate = nextOccurrenceDate(meta.due, meta.repeat);
+        const newRaw = setRawDue(m[4], nextDate);
+        const newLine = `${m[1]} ${m[3]}${newRaw}`;
+        const exists = lines
+          .slice(located.range[0], located.range[1] + 1)
+          .some((l) => l.trim() === newLine.trim());
+        if (!exists) lines.splice(target + 1, 0, newLine);
+      }
+    }
     await this.app.vault.modify(file, lines.join("\n"));
     await this.reloadFile(file);
   }

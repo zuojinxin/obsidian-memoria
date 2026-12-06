@@ -29,6 +29,20 @@ import { hatch, HatchedBuddy } from "./buddy/hatch";
 import { renderBuddy, renderEgg } from "./buddy/render";
 import { pickQuip } from "./buddy/quips";
 import {
+  BUCKET_ORDER,
+  ParsedTask,
+  PRIORITY_LABEL,
+  TaskBucket,
+  bucketOf,
+  collectOpenTasks,
+  compareTasks,
+  formatDueToken,
+  parseTasks,
+} from "./tasks";
+import { openDuePicker } from "./duepicker";
+import { openBoardPicker, VIEW_TYPE_MEMORIA_BOARD } from "./boardview";
+import type { BoardStore } from "./boards";
+import {
   replaceTextareaRange,
   setTextareaValue,
   WrapHandler,
@@ -81,6 +95,7 @@ export class MemoriaView extends ItemView {
     keyword: "",
   };
   private unsubscribe: (() => void) | null = null;
+  private boardsUnsub: (() => void) | null = null;
   private inputEl!: HTMLTextAreaElement;
   /** Keep the native image picker alive while iOS hands control to Photos/Camera. */
   private imagePickerEl: HTMLInputElement | null = null;
@@ -126,8 +141,11 @@ export class MemoriaView extends ItemView {
   /** 当前是否处于编辑某条 memo 的模式 */
   private editingMemo: Memo | null = null;
   private editBannerEl: HTMLElement | null = null;
-  /** v1.6.0: 编辑模式下的 datetime-local input（新建模式隐藏） */
+  /** v1.6.0: datetime-local input（编辑模式=改这条笔记的时间；新建模式=记录时间，默认现在）
+   *  Memoria+: 新建模式也显示，支持补记，用户手动改过后不再自动跟随"现在" */
   private editDateTimeEl: HTMLInputElement | null = null;
+  /** Memoria+: 新建模式下用户是否手动改过记录时间（改过就不再自动刷新为"现在"） */
+  private createTimeDirty = false;
   /** v2.2.0: 移动端 FAB 浮动按钮 —— 仅在 settings.mobileInputStyle === "fab"
    *  且当前是触屏设备时才显示；点击后给 root 加 `.is-fab-expanded` 让输入卡片
    *  滑出。可视性完全由 CSS 控制（@media + class 组合），这里只持引用方便
@@ -159,7 +177,11 @@ export class MemoriaView extends ItemView {
     private store: MemoStore,
     private settings: MemoriaSettings,
     /** v2.0.0: 持有 plugin 引用，用于在设置变化时 saveSettings */
-    private plugin: { saveSettings(): Promise<void> }
+    private plugin: {
+      saveSettings(): Promise<void>;
+      boards: BoardStore;
+      activateBoardView(path: string): Promise<void>;
+    }
   ) {
     super(leaf);
     // v1.1.14: pageLimit 初值从设置读取（之前硬编码 50，导致设置页的 pageSize 滑块完全无效）
@@ -192,6 +214,8 @@ export class MemoriaView extends ItemView {
     this.layoutObserver = new ResizeObserver(() => this.syncSidebarLayout());
     this.layoutObserver.observe(this.contentEl);
     this.unsubscribe = this.store.onChange(() => this.renderAll());
+    // Memoria+：看板里的任务也参与待办/日历，看板变动时同步刷新
+    this.boardsUnsub = this.plugin.boards.onChange(() => this.renderAll());
 
     // v2.0.14: Obsidian 内置命令「在新标签页中打开光标处链接」默认占用 Ctrl+Enter。
     //   v2.0.17: 发送快捷键改为 sendHotkey 可配置，两种模式互斥：
@@ -239,6 +263,7 @@ export class MemoriaView extends ItemView {
     this.workspaceLeafEl = null;
     this.disposeImagePicker();
     if (this.unsubscribe) this.unsubscribe();
+    if (this.boardsUnsub) this.boardsUnsub();
     if (this.tagSuggest) {
       this.tagSuggest.destroy();
       this.tagSuggest = null;
@@ -297,6 +322,25 @@ export class MemoriaView extends ItemView {
     //   之前把数据报告按钮塞在 search-wrap 里，会让人误以为和搜索是同一组功能，
     //   现在改成独立的 topbar-tools 区域，语义上"左内容右工具"，也方便未来扩展。
     const tools = topBar.createDiv({ cls: "memoria-topbar-tools" });
+
+    // Memoria+：看板入口
+    const boardBtn = tools.createEl("button", {
+      cls: "memoria-icon-btn",
+      attr: { "aria-label": "Memoria 看板" },
+    });
+    setIcon(boardBtn, "square-kanban");
+    boardBtn.addEventListener("click", () => {
+      openBoardPicker(this.app, this.plugin.boards, (path) => {
+        const leaf = createMainLeaf(this.app);
+        void leaf
+          .setViewState({
+            type: VIEW_TYPE_MEMORIA_BOARD,
+            active: true,
+            state: { boardPath: path },
+          })
+          .then(() => this.app.workspace.revealLeaf(leaf));
+      });
+    });
 
     // v2.0.0: 密度切换按钮 —— 紧凑 / 宽松两档切换
     //   紧凑模式每张卡片只显示前几行，适合"找某条"的高密度浏览
@@ -622,6 +666,8 @@ export class MemoriaView extends ItemView {
     //   有诡异行为（动画只跑 30% 路程就跳到终点），换成 JS class 触发能完整走完 0.7s。
     this.inputEl.addEventListener("focus", () => {
       inputCard.addClass("is-focused");
+      // Memoria+: 新建态下，聚焦时把记录时间刷新为"现在"（用户手动改过则不动）
+      this.refreshCreateTime();
     });
     this.inputEl.addEventListener("blur", () => {
       inputCard.removeClass("is-focused");
@@ -797,18 +843,37 @@ export class MemoriaView extends ItemView {
       this.showTablePicker(addTableBtn);
     });
 
+    // Memoria+：到期时间（日期 + 时间）选择器
+    const dueBtn = toolLeft.createEl("button", {
+      cls: "memoria-tool-btn",
+      attr: { "aria-label": t("toolbar.insertDue") },
+    });
+    setIcon(dueBtn, "calendar-clock");
+    dueBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.showDuePicker(dueBtn);
+    });
+
     // v1.2.1: 去掉 "Ctrl+Enter · 拖拽/粘贴图片" 提示，让输入区更清爽
 
     const submitWrap = inputToolbar.createDiv({ cls: "memoria-submit-wrap" });
-    // v1.6.0: 编辑模式下可修改时间。新建模式默认隐藏，进入编辑模式时填值并显示。
+    // v1.6.0: 编辑模式下可修改时间。
     //   用原生 datetime-local，iOS 上是滚轮选择器，PC 上是日历 + 时间双控件，
     //   全平台体验一致且零依赖。
+    // Memoria+: 新建模式也显示（默认"现在"），想补记就直接改，不用先发再改。
     const editDateTimeInput = submitWrap.createEl("input", {
-      cls: "memoria-edit-datetime memoria-hidden",
+      cls: "memoria-edit-datetime memoria-datetime-create",
       type: "datetime-local",
-      attr: { step: "60", title: t("input.editTimeTitle") },
+      attr: { step: "60", title: t("input.recordTimeTitle") },
     });
     this.editDateTimeEl = editDateTimeInput;
+    this.setCreateTimeNow(editDateTimeInput);
+    editDateTimeInput.addEventListener("input", () => {
+      if (this.editingMemo === null) this.createTimeDirty = true;
+    });
+    editDateTimeInput.addEventListener("change", () => {
+      if (this.editingMemo === null) this.createTimeDirty = true;
+    });
     const cancelBtn = submitWrap.createEl("button", {
       cls: "memoria-cancel-btn memoria-hidden",
       text: t("input.cancel"),
@@ -854,6 +919,70 @@ export class MemoriaView extends ItemView {
     // v2.0.13: 同步保存草稿（之前只在主 input 监听器里保存，按钮触发的修改没保存到草稿）
     if (!this.editingMemo) this.saveDraft(el.value);
     // v2.0.17: 同步输入卡片展开/收起态
+    this.syncInputCardContentState();
+  }
+
+  /**
+   * Memoria+：到期时间选择器。
+   * 原生 date + time 双控件（不依赖任何库），支持快捷按钮。
+   * 写入时只改「光标所在行」的到期标记，不碰其它行。
+   */
+  private showDuePicker(anchor: HTMLElement): void {
+    // 读取光标所在行已有的到期信息，回填到面板
+    const caret = this.inputEl.selectionStart ?? this.inputEl.value.length;
+    const value = this.inputEl.value;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, caret - 1)) + 1;
+    const lineEndIdx = value.indexOf("\n", caret);
+    const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+    const lineText = value.slice(lineStart, lineEnd);
+    const dm = lineText.match(/(?:📅|📆)\s*(\d{4}-\d{2}-\d{2})/);
+    const tm = lineText.match(/(?:⏰|🕘)\s*(\d{1,2}:\d{2})(?:\s*[-–~]\s*(\d{1,2}:\d{2}))?/);
+    const rm = lineText.match(/(?:🔔|🔕)\s*(准时|提前\d+(?:分钟|小时|天))/);
+    const rp = lineText.match(/(?:🔁|🔂)\s*(每周工作日|每天|每周|每月|每年)/);
+
+    const dueDays = new Set(this.buildDueMap().keys());
+    openDuePicker({
+      anchor,
+      initial: {
+        date: dm ? dm[1] : null,
+        time: tm ? tm[1].padStart(5, "0") : null,
+        reminder: rm ? rm[1] : null,
+        repeat: rp ? rp[1] : null,
+      },
+      dueDays,
+      onApply: (v) => {
+        this.applyDueToken(
+          v?.date
+            ? formatDueToken(v.date, v.time, null, v.reminder, v.repeat)
+            : null
+        );
+      },
+    });
+  }
+
+  /** 把到期标记写到光标所在行（token=null 表示清除该行标记） */
+  private applyDueToken(token: string | null): void {
+    const el = this.inputEl;
+    const value = el.value;
+    const caret = el.selectionStart ?? value.length;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, caret - 1)) + 1;
+    const nl = value.indexOf("\n", caret);
+    const lineEnd = nl === -1 ? value.length : nl;
+    let line = value.slice(lineStart, lineEnd)
+      .replace(/(?:📅|📆)\s*\d{4}-\d{2}-\d{2}/g, "")
+      .replace(/(?:⏰|🕘)\s*\d{1,2}:\d{2}(?:\s*[-–~]\s*\d{1,2}:\d{2})?/g, "")
+      .replace(/(?:🔔|🔕)\s*(?:准时|提前\d+(?:分钟|小时|天))/g, "")
+      .replace(/(?:🔁|🔂)\s*(?:每周工作日|每天|每周|每月|每年)/g, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/\s+$/g, "");
+    if (token) line = `${line} ${token}`.replace(/^\s+/, "");
+    const next = value.slice(0, lineStart) + line + value.slice(lineEnd);
+    setTextareaValue(el, next);
+    const pos = lineStart + line.length;
+    el.setSelectionRange(pos, pos);
+    el.focus();
+    this.autoResizeInput();
+    if (!this.editingMemo) this.saveDraft(el.value);
     this.syncInputCardContentState();
   }
 
@@ -1479,8 +1608,29 @@ export class MemoriaView extends ItemView {
         //     2. 用户已经在文本里手打了相同标签 → 不重复加
         //     3. 标签作为新行追加在末尾，不破坏用户原排版
         const finalText = this.appendActiveTagIfMissing(text);
-        await this.store.addMemo(finalText);
-        new Notice(t("notice.saved"));
+        // Memoria+: 新建时可自定义记录时间（补记），默认"现在"
+        const dtStr = this.editDateTimeEl?.value ?? "";
+        let when: Date | null = null;
+        if (dtStr) {
+          const parsed = new Date(dtStr);
+          if (!isNaN(parsed.getTime())) when = parsed;
+        }
+        if (when) {
+          await this.store.addMemo(finalText, when);
+          const todayKey = this.toDateTimeLocal(new Date()).slice(0, 10);
+          const whenKey = this.toDateTimeLocal(when).slice(0, 10);
+          new Notice(
+            whenKey === todayKey
+              ? t("notice.saved")
+              : t("notice.savedToDate", { date: whenKey })
+          );
+        } else {
+          await this.store.addMemo(finalText);
+          new Notice(t("notice.saved"));
+        }
+        // 发送后记录时间回到"现在"，下一次不用手动清
+        this.createTimeDirty = false;
+        this.setCreateTimeNow();
       }
       // v1.1.14: 接入 settings.clearAfterSave（之前无条件清空，设置项形同虚设）
       //   编辑模式下 exitEditMode() 已经把 inputEl 恢复为草稿，此处不再强清；
@@ -1823,11 +1973,16 @@ export class MemoriaView extends ItemView {
   /** 退出编辑模式，恢复新建笔记状态
    *  v1.1.7: 恢复之前暂存的草稿
    *  v1.6.0: 清空 datetime input
+   *  Memoria+: 不是清空，而是重置为"现在"，新建态也用它记录时间
    */
   private exitEditMode(): void {
     this.editingMemo = null;
     this.inputEl.value = this.loadDraft();
-    if (this.editDateTimeEl) this.editDateTimeEl.value = "";
+    if (this.editDateTimeEl) {
+      this.createTimeDirty = false;
+      this.setCreateTimeNow();
+      this.editDateTimeEl.setAttr("title", t("input.recordTimeTitle"));
+    }
     this.updateEditBanner();
     // v1.1.8: 草稿长度不一，重算高度
     this.autoResizeInput();
@@ -1842,8 +1997,31 @@ export class MemoriaView extends ItemView {
     }
   }
 
+  /** Memoria+: Date → datetime-local 需要的 "yyyy-MM-ddTHH:mm"（本地时区） */
+  private toDateTimeLocal(d: Date): string {
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(
+      d.getDate()
+    )}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  /** Memoria+: 把输入框填成"现在" */
+  private setCreateTimeNow(el?: HTMLInputElement | null): void {
+    const input = el ?? this.editDateTimeEl;
+    if (!input) return;
+    input.value = this.toDateTimeLocal(new Date());
+  }
+
+  /** Memoria+: 新建态下把记录时间跟随"现在"（用户手动改过就保持不动） */
+  private refreshCreateTime(): void {
+    if (this.editingMemo !== null) return;
+    if (this.createTimeDirty) return;
+    this.setCreateTimeNow();
+  }
+
   /** 刷新编辑模式的 UI 状态（取消按钮显隐 + 输入卡片的编辑态高亮）
    *  v1.6.0: 同步控制 datetime-local 输入框的显隐
+   *  Memoria+: 新建态也显示（记录时间，默认现在）
    */
   private updateEditBanner(): void {
     if (!this.editBannerEl) return;
@@ -1851,6 +2029,7 @@ export class MemoriaView extends ItemView {
     if (this.editingMemo) {
       this.editBannerEl.removeClass("memoria-hidden");
       this.editDateTimeEl?.removeClass("memoria-hidden");
+      this.editDateTimeEl?.setAttr("title", t("input.editTimeTitle"));
       inputCard?.addClass("is-editing");
       this.inputEl.setAttr(
         "placeholder",
@@ -1861,7 +2040,10 @@ export class MemoriaView extends ItemView {
       );
     } else {
       this.editBannerEl.addClass("memoria-hidden");
-      this.editDateTimeEl?.addClass("memoria-hidden");
+      // Memoria+: 新建态也保留时间控件（记录时间，默认现在）
+      this.editDateTimeEl?.removeClass("memoria-hidden");
+      this.editDateTimeEl?.setAttr("title", t("input.recordTimeTitle"));
+      this.refreshCreateTime();
       inputCard?.removeClass("is-editing");
       // v2.0.13: 如果当前按某个标签筛选，placeholder 提示用户保存时会自动加该标签
       if (this.filter.tag) {
@@ -2137,8 +2319,11 @@ export class MemoriaView extends ItemView {
           year: new Date().getFullYear(),
           month: new Date().getMonth(),
         };
+      const dueCounts = new Map<string, number>();
+      for (const [dateKey, arr] of this.buildDueMap()) dueCounts.set(dateKey, arr.length);
       renderCalendar(content, memos, {
         activeDate: this.filter.date,
+        dueCounts,
         onMonthChange: (year, month) => {
           this.calendarDisplay = { year, month };
         },
@@ -2438,6 +2623,9 @@ export class MemoriaView extends ItemView {
     for (const m of memos) dayMap.set(m.date, (dayMap.get(m.date) ?? 0) + 1);
 
     const grid = parent.createDiv({ cls: "memoria-heatmap" });
+    // Memoria+：到期任务分布（每天多少个未完成任务到期）
+    const dueCounts = new Map<string, number>();
+    for (const [dateKey, arr] of this.buildDueMap()) dueCounts.set(dateKey, arr.length);
     for (let w = 0; w < weeks; w++) {
       const col = grid.createDiv({ cls: "memoria-heatmap-col" });
       for (let d = 0; d < 7; d++) {
@@ -2445,10 +2633,11 @@ export class MemoriaView extends ItemView {
         day.setDate(startSunday.getDate() + w * 7 + d);
         const key = fmtDateLocal(day);
         const count = dayMap.get(key) ?? 0;
+        const due = dueCounts.get(key) ?? 0;
         const level =
           count === 0 ? 0 : count < 2 ? 1 : count < 4 ? 2 : count < 7 ? 3 : 4;
         const cell = col.createDiv({
-          cls: `memoria-heatmap-cell level-${level}`,
+          cls: `memoria-heatmap-cell level-${level}${due > 0 ? " has-due" : ""}`,
         });
         if (day > today) cell.addClass("future");
         // v2.0.0: 热力图 hover 增强 —— 显示那天的首条笔记预览
@@ -2462,7 +2651,9 @@ export class MemoriaView extends ItemView {
           cell.addEventListener("mouseleave", () => {
             this.hideHeatmapTooltip();
           });
-          // 点击跳到那天
+        }
+        if (count > 0 || due > 0) {
+          // 点击跳到那天（Memoria+：只有到期任务的日子也能点）
           cell.addEventListener("click", () => {
             this.calendarDisplay = {
               year: Number(key.slice(0, 4)),
@@ -2473,11 +2664,12 @@ export class MemoriaView extends ItemView {
             this.renderList();
           });
           cell.addClass("memoria-clickable");
-        } else {
-          cell.setAttr(
-            "title",
-            `${key}  ${t("list.totalCount", { n: count })}`
-          );
+        }
+        if (count === 0) {
+          const extra = due > 0 ? ` · ${t("agenda.dueThatDay")} ${due}` : "";
+          cell.setAttr("title", `${key}  ${t("list.totalCount", { n: count })}${extra}`);
+        } else if (due > 0) {
+          cell.setAttr("title", `${key} · ${t("agenda.dueThatDay")} ${due}`);
         }
       }
     }
@@ -2918,7 +3110,15 @@ export class MemoriaView extends ItemView {
       });
       this.renderReviewToolbar(this.listEl);
     }
+    // Memoria+：今天 / 指定日期视图 = 议程层（今日待办 / 逾期 / 该日到期）+ 原有笔记流
+    let agendaShown = false;
+    if (this.filter.preset === "today" || this.filter.date) {
+      agendaShown = this.renderAgendaSections(memos.length);
+    }
+
     if (memos.length === 0) {
+      // 议程里已经有待办时，不再显示"暂无笔记"的空状态
+      if (agendaShown) return;
       const empty = this.listEl.createDiv({ cls: "memoria-empty" });
       // v1.1.19: 在"回顾-每日"模式下给随机 5 条的跳转，避免死页面
       if (this.filter.preset === "on-this-day") {
@@ -2966,6 +3166,19 @@ export class MemoriaView extends ItemView {
         text: t("empty.defaultSub"),
       });
       return;
+    }
+
+    // Memoria+：待办视图改为「任务级看板」——按到期日分组、组内按优先级排序
+    if (this.filter.preset === "todo") {
+      this.renderTaskBoard(memos);
+      return;
+    }
+
+    // Memoria+：今天视图在议程之后加一条分隔标题
+    if (agendaShown && this.filter.preset === "today") {
+      this.listEl
+        .createDiv({ cls: "memoria-day-head memoria-agenda-divider" })
+        .setText(t("agenda.memosToday"));
     }
 
     // 分离置顶笔记和其他笔记
@@ -3021,6 +3234,184 @@ export class MemoriaView extends ItemView {
       const more = this.listEl.createDiv({ cls: "memoria-load-more" });
       more.setText(t("list.loadMore", { n: memos.length - this.pageLimit }));
     }
+  }
+
+  /** Memoria+：把所有未完成任务按到期日归档（日历 / 今天视图共用） */
+  private buildDueMap(): Map<string, ParsedTask[]> {
+    const map = new Map<string, ParsedTask[]>();
+    const tasks: ParsedTask[] = [];
+    for (const memo of this.store.getAll()) tasks.push(...parseTasks(memo));
+    // Memoria+：看板任务也进日历 / 今天议程
+    tasks.push(...this.plugin.boards.allTasks());
+    for (const task of tasks) {
+      if (task.checked || !task.due) continue;
+      const arr = map.get(task.due) ?? [];
+      arr.push(task);
+      map.set(task.due, arr);
+    }
+    for (const arr of map.values()) arr.sort(compareTasks);
+    return map;
+  }
+
+  /** 渲染一个任务区块（标题 + 计数 + 任务行） */
+  private renderTaskSection(tasks: ParsedTask[], title: string, cls: string): void {
+    const group = this.listEl.createDiv({ cls: `memoria-task-group ${cls}` });
+    const head = group.createDiv({ cls: "memoria-task-head" });
+    head.createSpan({ cls: "memoria-task-head-title", text: title });
+    head.createSpan({ cls: "memoria-task-head-count", text: String(tasks.length) });
+    for (const task of tasks) this.renderTaskRow(group, task);
+  }
+
+  /** Memoria+：今天 / 指定日期视图顶部的议程层。
+   *  返回是否渲染了任何区块（供空状态判断）。 */
+  private renderAgendaSections(memoCount = 0): boolean {
+    const dueMap = this.buildDueMap();
+    const todayStr = fmtDateLocal(new Date());
+    let shown = false;
+
+    if (this.filter.preset === "today") {
+      const todayTasks = dueMap.get(todayStr) ?? [];
+      if (todayTasks.length) {
+        this.renderTaskSection(
+          todayTasks,
+          `☀️ ${t("agenda.today")}`,
+          "memoria-task-today"
+        );
+        shown = true;
+      }
+      const overdue: ParsedTask[] = [];
+      for (const [d, arr] of dueMap) {
+        if (d < todayStr) overdue.push(...arr);
+      }
+      overdue.sort(compareTasks);
+      if (overdue.length) {
+        this.renderTaskSection(
+          overdue,
+          `⚠️ ${t("agenda.overdue")}`,
+          "memoria-task-overdue"
+        );
+        shown = true;
+      }
+    }
+
+    if (this.filter.date) {
+      const tasks = dueMap.get(this.filter.date) ?? [];
+      if (tasks.length) {
+        this.renderTaskSection(
+          tasks,
+          `📅 ${t("agenda.dueThatDay")}`,
+          "memoria-task-date"
+        );
+        // 修正顶部统计：该日只有到期任务、没有笔记时，"共 0 条"会误导
+        const metaLeft = this.listEl.querySelector(".memoria-list-meta-left");
+        if (metaLeft) {
+          metaLeft.setText(
+            `📅 ${this.filter.date} · ${t("agenda.meta", {
+              notes: memoCount,
+              tasks: tasks.length,
+            })}`
+          );
+        }
+        shown = true;
+      }
+    }
+
+    return shown;
+  }
+
+  /**
+   * Memoria+：待办看板。
+   * 把 memo 里的 `- [ ]` 拆成任务，按 逾期 / 今天 / 明天 / 一周内 / 更晚 / 无日期 分组，
+   * 组内按「日期 → 优先级」排序。这样一眼能看出哪件急、哪件重要。
+   */
+  private renderTaskBoard(memos: Memo[]): void {
+    const buckets = collectOpenTasks(memos, this.plugin.boards.allTasks());
+    const labels: Record<TaskBucket, string> = {
+      overdue: t("todo.bucket.overdue"),
+      today: t("todo.bucket.today"),
+      tomorrow: t("todo.bucket.tomorrow"),
+      week: t("todo.bucket.week"),
+      later: t("todo.bucket.later"),
+      none: t("todo.bucket.none"),
+    };
+    const all = BUCKET_ORDER.reduce((n, b) => n + buckets.get(b)!.length, 0);
+    const meta = this.listEl.querySelector(".memoria-list-meta-left");
+    if (meta) meta.setText(`${t("sidebar.todo")} · 共 ${all} 个任务`);
+
+    for (const bucket of BUCKET_ORDER) {
+      const list = buckets.get(bucket)!;
+      if (!list.length) continue;
+      this.renderTaskSection(list, labels[bucket], `memoria-task-${bucket}`);
+    }
+  }
+
+  private renderTaskRow(parent: HTMLElement, task: ParsedTask): void {
+    const bucket = bucketOf(task);
+    const row = parent.createDiv({ cls: "memoria-task-row" });
+    if (bucket === "overdue") row.addClass("is-overdue");
+    if (task.priority !== "none") row.addClass(`prio-${task.priority}`);
+
+    const box = row.createEl("input", { type: "checkbox", cls: "memoria-task-check" });
+    box.addEventListener("click", (e) => e.stopPropagation());
+    box.addEventListener("change", () => {
+      const isBoard = this.plugin.boards.isBoardPath(task.memo.file);
+      const op = isBoard
+        ? this.plugin.boards.setCardChecked(task.memo.file, task.rawText, box.checked)
+        : this.store.setTaskChecked(task.memo, task.rawText, box.checked);
+      void op
+        .then(() => this.renderList())
+        .catch((err: unknown) => {
+          new Notice(String((err as Error)?.message ?? err));
+        });
+    });
+
+    const body = row.createDiv({ cls: "memoria-task-body" });
+    const title = body.createDiv({ cls: "memoria-task-text", text: task.text });
+    title.addEventListener("click", () => {
+      if (this.plugin.boards.isBoardPath(task.memo.file)) {
+        void this.plugin.activateBoardView(task.memo.file);
+        return;
+      }
+      void this.openInFile(task.memo);
+    });
+
+    const meta = body.createDiv({ cls: "memoria-task-meta" });
+    if (task.due) {
+      const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-due" });
+      const icon = chip.createSpan({ cls: "memoria-chip-icon" });
+      setIcon(icon, "calendar");
+      chip.createSpan({
+        text: `${task.due}${
+          task.dueTime
+            ? ` ${task.dueTime}${task.dueEndTime ? `-${task.dueEndTime}` : ""}`
+            : ""
+        }`,
+      });
+      if (bucket === "overdue") chip.addClass("is-late");
+    }
+    if (task.priority !== "none") {
+      meta.createSpan({
+        cls: `memoria-task-chip memoria-task-prio prio-${task.priority}`,
+        text: `⚑ ${PRIORITY_LABEL[task.priority]}`,
+      });
+    }
+    if (task.reminder) {
+      const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-remind" });
+      const icon = chip.createSpan({ cls: "memoria-chip-icon" });
+      setIcon(icon, "bell");
+      chip.createSpan({ text: task.reminder });
+    }
+    if (task.repeat) {
+      const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-repeat" });
+      const icon = chip.createSpan({ cls: "memoria-chip-icon" });
+      setIcon(icon, "repeat");
+      chip.createSpan({ text: task.repeat });
+    }
+    const fromBoard = this.plugin.boards.isBoardPath(task.memo.file);
+    meta.createSpan({
+      cls: `memoria-task-src${fromBoard ? " is-board" : ""}`,
+      text: fromBoard ? `看板 · ${task.memo.date}` : `${task.memo.date} ${task.memo.time}`,
+    });
   }
 
   /**

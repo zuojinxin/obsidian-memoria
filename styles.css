@@ -5212,3 +5212,1736 @@ body.sc-style-context-background-image
   .memoria-card-body.is-collapsed::after {
   background: transparent;
 }
+
+/* ================= Memoria+ 追加：到期时间选择器 + 待办看板 ================= */
+
+.memoria-due-popover {
+  position: fixed;
+  z-index: 9999;
+  width: 300px;
+  padding: 0;
+  overflow: hidden;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+}
+
+/* 顶部 Tab：日期 / 时间段 */
+.memoria-dp-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 10px 12px 0;
+}
+
+.memoria-dp-tab {
+  flex: 1;
+  padding: 6px 0;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  background: var(--background-secondary);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.memoria-dp-tab.is-active {
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--background-modifier-border);
+}
+
+/* 快捷预设：今天 / 明天 / 一周后 / 今晚 */
+.memoria-dp-presets {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 12px 14px 6px;
+}
+
+.memoria-dp-preset {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--text-muted);
+  transition: background 0.12s, color 0.12s;
+}
+
+.memoria-dp-preset:hover {
+  background: var(--background-modifier-hover);
+  color: var(--interactive-accent);
+}
+
+.memoria-dp-preset-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.memoria-dp-preset-label {
+  font-size: 10.5px;
+  line-height: 1;
+}
+
+/* 迷你月历 */
+.memoria-dp-cal {
+  padding: 4px 12px 6px;
+}
+
+.memoria-dp-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px 6px;
+}
+
+.memoria-dp-month {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.memoria-dp-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.memoria-dp-nav:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.memoria-dp-nav svg {
+  width: 15px;
+  height: 15px;
+}
+
+.memoria-dp-week {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  padding-bottom: 2px;
+}
+
+.memoria-dp-wday {
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+
+.memoria-dp-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  row-gap: 2px;
+}
+
+.memoria-dp-cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  font-size: 12px;
+  color: var(--text-normal);
+  border-radius: 999px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.memoria-dp-cell:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-dp-cell.is-out {
+  color: var(--text-faint);
+  opacity: 0.6;
+  cursor: default;
+}
+
+.memoria-dp-cell.is-out:hover {
+  background: transparent;
+}
+
+.memoria-dp-cell.is-today:not(.is-sel) {
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
+  color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.memoria-dp-cell.is-sel {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-weight: 600;
+}
+
+.memoria-dp-dot {
+  position: absolute;
+  bottom: 3px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--color-orange, #d9912f);
+}
+
+.memoria-dp-cell.is-sel .memoria-dp-dot {
+  background: var(--text-on-accent, #fff);
+}
+
+/* 时间 / 开始 / 结束 / 全天 */
+.memoria-dp-rows {
+  border-top: 1px solid var(--background-modifier-border);
+  padding: 2px 0;
+}
+
+.memoria-dp-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.memoria-dp-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+/* 展开中的行保持浅灰底（参考 App） */
+.memoria-dp-row.is-open {
+  background: var(--background-modifier-hover);
+}
+
+/* 已设置值的行：图标、标题、值统一走主题色 */
+.memoria-dp-row.has-value .memoria-dp-row-icon,
+.memoria-dp-row.has-value .memoria-dp-row-label,
+.memoria-dp-row.has-value .memoria-dp-row-value {
+  color: var(--interactive-accent);
+}
+
+.memoria-dp-row.is-muted {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.memoria-dp-row-icon {
+  display: flex;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.memoria-dp-row-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.memoria-dp-row-label {
+  color: var(--text-muted);
+}
+
+.memoria-dp-row-value {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
+}
+
+.memoria-dp-row-value.is-empty {
+  color: var(--text-faint);
+}
+
+/* 时间文本：平时是文字，点一下才变输入框 */
+.memoria-dp-time-text {
+  cursor: text;
+}
+
+.memoria-dp-row-chev {
+  display: flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
+.memoria-dp-row-chev svg {
+  width: 15px;
+  height: 15px;
+}
+
+.memoria-dp-allday-row {
+  cursor: default;
+}
+
+.memoria-dp-switch {
+  margin-left: auto;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  position: relative;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.memoria-dp-switch.is-on {
+  background: var(--interactive-accent);
+}
+
+.memoria-dp-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+
+.memoria-dp-switch.is-on .memoria-dp-switch-knob {
+  transform: translateX(15px);
+}
+
+/* 时间列表浮层 */
+.memoria-dp-timelist {
+  position: absolute;
+  z-index: 3;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16);
+}
+
+.memoria-dp-time-item {
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-normal);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.memoria-dp-time-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-dp-time-item.is-sel {
+  color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+/* 底部按钮 */
+.memoria-dp-foot {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.memoria-dp-btn {
+  flex: 1;
+  height: 30px;
+  font-size: 12.5px;
+  border-radius: 7px;
+  box-shadow: none;
+}
+
+.memoria-task-group {
+  margin-bottom: 18px;
+}
+
+.memoria-task-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.memoria-task-head-count {
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+}
+
+.memoria-task-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+  background: var(--background-primary-alt);
+}
+
+.memoria-task-row.is-overdue {
+  border-left-color: var(--text-error);
+}
+
+.memoria-task-row.prio-highest,
+.memoria-task-row.prio-high {
+  border-left-color: var(--text-error);
+  background: color-mix(in srgb, var(--text-error) 6%, var(--background-primary-alt));
+}
+
+.memoria-task-row.prio-medium {
+  border-left-color: var(--color-orange, #e0a94b);
+}
+
+.memoria-task-check {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+
+.memoria-task-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.memoria-task-text {
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.memoria-task-text:hover {
+  color: var(--text-accent);
+}
+
+.memoria-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.memoria-task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+
+.memoria-task-chip.is-late {
+  color: var(--text-error);
+  background: color-mix(in srgb, var(--text-error) 12%, transparent);
+}
+
+.memoria-task-chip.prio-highest,
+.memoria-task-chip.prio-high {
+  color: var(--text-error);
+}
+
+.memoria-task-chip.prio-medium {
+  color: var(--color-orange, #d9912f);
+}
+
+.memoria-task-src {
+  margin-left: auto;
+  opacity: 0.75;
+}
+
+/* ================= Memoria+ 追加：日历到期联动 + 今天议程 ================= */
+
+/* Memoria+：到期任务改用底部小圆点，避免数字角标压住日期 */
+.memoria-cal-cell.has-due {
+  cursor: pointer;
+}
+
+.memoria-cal-marks {
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+}
+
+.memoria-cal-marks .memoria-cal-dot {
+  position: static;
+  transform: none;
+}
+
+.memoria-cal-due-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--color-orange, #d9912f);
+}
+
+.memoria-cal-cell.is-active .memoria-cal-due-dot {
+  background: var(--text-on-accent, #fff);
+}
+
+.memoria-heatmap-cell.has-due {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-orange, #d9912f) 70%, transparent);
+}
+
+.memoria-agenda-divider {
+  margin: 16px 0 8px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--background-modifier-border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.memoria-task-today .memoria-task-head-title {
+  color: var(--text-accent);
+}
+
+.memoria-task-overdue .memoria-task-head-title {
+  color: var(--text-error);
+}
+
+.memoria-task-date .memoria-task-head-title {
+  color: var(--text-normal);
+}
+
+/* Memoria+：新建态的时间控件走轻量样式（虚线感/无边框），编辑态保持实边框 */
+.memoria-input-card:not(.is-editing) .memoria-datetime-create {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.memoria-input-card:not(.is-editing) .memoria-datetime-create:hover,
+.memoria-input-card:not(.is-editing) .memoria-datetime-create:focus {
+  border-color: var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+
+/* 弹层内行显隐（.memoria-hidden 被 .memoria-dp-row 的 display:flex 覆盖，需更具体的规则） */
+.memoria-dp-row.memoria-hidden {
+  display: none;
+}
+.memoria-dp-row.memoria-dp-range-row {
+  border-top: 1px dashed transparent;
+}
+
+/* Memoria+：到期面板 v2 —— 可手输时间、清除、行内选项列表 */
+.memoria-dp-input {
+  width: 66px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  text-align: right;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--interactive-accent);
+}
+
+.memoria-dp-input:focus {
+  box-shadow: none;
+  outline: none;
+  color: var(--interactive-accent);
+}
+
+.memoria-dp-input::placeholder {
+  color: var(--text-faint);
+}
+
+.memoria-dp-x {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 2px;
+  border-radius: 50%;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.memoria-dp-x:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+/* 时间行右侧：平时显示 ›，悬停/展开时 › 换成 ×（参考 App） */
+.memoria-dp-timerow .memoria-dp-x {
+  display: none;
+}
+
+.memoria-dp-timerow:hover .memoria-dp-x,
+.memoria-dp-timerow.is-open .memoria-dp-x {
+  display: flex;
+}
+
+.memoria-dp-timerow:hover .memoria-dp-row-chev,
+.memoria-dp-timerow.is-open .memoria-dp-row-chev {
+  display: none;
+}
+
+.memoria-dp-list {
+  max-height: 260px;
+  overflow-y: auto;
+  margin: 4px 14px 10px;
+  padding: 4px 0;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
+}
+
+.memoria-dp-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 0;
+  font-size: 13px;
+  color: var(--text-normal);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.memoria-dp-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-dp-item.is-sel {
+  color: var(--interactive-accent);
+  font-weight: 500;
+}
+
+.memoria-dp-check {
+  display: flex;
+  align-items: center;
+  color: var(--interactive-accent);
+}
+
+.memoria-dp-check svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* 任务行上的提醒 / 重复小标签 */
+.memoria-task-remind {
+  color: var(--color-purple, #9a6ef0);
+}
+
+.memoria-task-repeat {
+  color: var(--text-muted);
+}
+
+/* 覆盖 Obsidian 核心 input[type=text] 的默认边框/底色，时间输入必须"裸"显示 */
+.memoria-dp input.memoria-dp-input,
+.memoria-dp input.memoria-dp-input:hover,
+.memoria-dp input.memoria-dp-input:focus {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+  height: auto;
+  min-height: 0;
+}
+
+/* ================= Memoria+ 看板 ================= */
+
+.memoria-board-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0;
+  background: var(--background-primary);
+}
+
+.memoria-board-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  padding: 18px 22px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.memoria-board-eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--text-faint);
+  margin-bottom: 4px;
+}
+
+.memoria-board-title-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.memoria-board-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text-normal);
+  letter-spacing: -0.01em;
+}
+
+.memoria-board-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.memoria-board-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.memoria-board-tab {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  box-shadow: none;
+}
+
+.memoria-board-tab:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.memoria-board-tab.is-active {
+  background: rgba(138, 108, 240, 0.12);
+  color: var(--interactive-accent);
+}
+
+.memoria-board-tab-count {
+  margin-left: 5px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+
+.memoria-board-tab.is-active .memoria-board-tab-count {
+  color: var(--interactive-accent);
+}
+
+.memoria-board-col-empty {
+  padding: 14px 10px 16px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.memoria-board-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 2px;
+}
+
+.memoria-board-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-shadow: none;
+}
+
+.memoria-board-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-board-btn.mod-cta {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.memoria-board-icon-btn {
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+}
+
+.memoria-board-columns {
+  flex: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 14px 20px 22px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.memoria-board-col {
+  flex: 1 1 224px;
+  min-width: 224px;
+  max-width: 300px;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 9px 9px 7px;
+  border-radius: 12px;
+  background: var(--background-secondary);
+  border: 1.5px solid transparent;
+  --board-col-color: var(--interactive-accent);
+}
+
+.memoria-board-col.is-drop-target {
+  border-color: var(--interactive-accent);
+  background: var(--background-modifier-hover);
+}
+
+.memoria-board-col-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 1px 4px 9px;
+}
+
+.memoria-board-col-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--board-col-color);
+}
+
+.memoria-board-col-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-normal);
+}
+
+.memoria-board-col-count {
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+}
+
+.memoria-board-done-tag {
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: rgba(70, 179, 137, 0.14);
+  color: #3aa675;
+  font-size: 10px;
+  display: flex;
+  align-items: center;
+}
+
+.memoria-board-col-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 9px;
+  color: var(--text-muted);
+  font-size: 15px;
+}
+
+.memoria-board-col-actions span {
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.memoria-board-col-actions span:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.memoria-board-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  min-height: 40px;
+}
+
+.memoria-board-card {
+  position: relative;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  padding: 10px 11px 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  cursor: grab;
+}
+
+.memoria-board-card:hover {
+  border-color: var(--background-modifier-border-hover);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.07);
+}
+
+.memoria-board-card.is-dragging {
+  opacity: 0.55;
+  transform: rotate(1.5deg);
+}
+
+.memoria-board-card.is-done .memoria-board-card-title {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+.memoria-board-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.memoria-board-card-check {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+
+.memoria-board-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-normal);
+  word-break: break-word;
+}
+
+.memoria-board-card-priority {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.memoria-board-card-priority svg {
+  width: 13px;
+  height: 13px;
+}
+
+.memoria-board-card-priority.is-high {
+  color: var(--color-red);
+}
+
+.memoria-board-card-priority.is-medium {
+  color: var(--color-yellow);
+}
+
+.memoria-board-card-priority.is-low {
+  color: var(--color-blue);
+}
+
+.memoria-board-note-icon {
+  display: flex;
+  align-items: center;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.memoria-board-note-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-board-card-excerpt {
+  margin: 6px 0 0 22px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.memoria-board-card-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 7px 0 0 22px;
+}
+
+.memoria-board-chip {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  font-size: 10px;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.memoria-board-chip.is-due {
+  background: rgba(217, 145, 47, 0.14);
+  color: #b97b24;
+}
+
+.memoria-board-card-foot {
+  display: flex;
+  align-items: center;
+  margin: 7px 0 0 22px;
+}
+
+.memoria-board-card-src {
+  font-size: 9.5px;
+  color: var(--text-faint);
+}
+
+.memoria-board-col-add {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.memoria-board-composer {
+  margin: 0 0 8px;
+}
+
+.memoria-board-quickadd {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 3px 5px 3px 7px;
+  border: 1px solid var(--interactive-accent);
+  border-radius: 8px;
+  background: var(--background-primary);
+}
+
+.memoria-board-quickadd-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 3px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-normal);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.memoria-board-quickadd-input:focus {
+  border: 0;
+  outline: none;
+  box-shadow: none;
+}
+
+.memoria-board-quickadd-input::placeholder {
+  color: var(--text-faint);
+}
+
+.memoria-board-quickadd-tools {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex: 0 0 auto;
+}
+
+.memoria-board-quickadd-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  box-shadow: none;
+}
+
+.memoria-board-quickadd-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.memoria-board-quickadd-btn.is-set {
+  color: var(--text-normal);
+}
+
+.memoria-board-quickadd-icon {
+  display: flex;
+  align-items: center;
+}
+
+.memoria-board-quickadd-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-board-quickadd-date {
+  line-height: 1;
+}
+
+.memoria-board-quickadd-btn.is-high .memoria-board-quickadd-icon {
+  color: var(--color-red);
+}
+
+.memoria-board-quickadd-btn.is-medium .memoria-board-quickadd-icon {
+  color: var(--color-yellow);
+}
+
+.memoria-board-quickadd-btn.is-low .memoria-board-quickadd-icon {
+  color: var(--color-blue);
+}
+
+.memoria-priority-popover {
+  position: fixed;
+  z-index: var(--layer-popover, 100);
+  width: 154px;
+  padding: 5px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 9px;
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s, 0 8px 24px rgba(0, 0, 0, 0.12));
+}
+
+.memoria-priority-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 12px;
+  box-shadow: none;
+  text-align: left;
+}
+
+.memoria-priority-option:hover,
+.memoria-priority-option.is-active {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-priority-flag {
+  display: flex;
+  align-items: center;
+}
+
+.memoria-priority-flag svg {
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-priority-option.is-high .memoria-priority-flag {
+  color: var(--color-red);
+}
+
+.memoria-priority-option.is-medium .memoria-priority-flag {
+  color: var(--color-yellow);
+}
+
+.memoria-priority-option.is-low .memoria-priority-flag {
+  color: var(--color-blue);
+}
+
+.memoria-priority-option.is-none .memoria-priority-flag {
+  color: var(--text-faint);
+}
+
+.memoria-board-card-del {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-faint);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  box-shadow: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.memoria-board-card-del svg {
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-board-card:hover .memoria-board-card-del,
+.memoria-board-card-del:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.memoria-board-card-del:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-error);
+}
+
+.memoria-board-card-top {
+  padding-right: 20px;
+}
+
+.memoria-board-empty {
+  margin: 40px auto;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.memoria-board-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-normal);
+  margin-bottom: 6px;
+}
+
+.memoria-board-empty-desc {
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+
+/* 看板选择器 / 新建看板 / 卡片弹窗 */
+.memoria-board-picker-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.memoria-board-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  cursor: pointer;
+}
+
+.memoria-board-picker-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-board-picker-item.is-system {
+  border-color: var(--interactive-accent);
+  background: rgba(138, 108, 240, 0.06);
+}
+
+.memoria-board-picker-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.memoria-board-system-tag {
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: rgba(138, 108, 240, 0.14);
+  color: var(--interactive-accent);
+  font-size: 9.5px;
+  display: flex;
+  align-items: center;
+}
+
+.memoria-board-picker-icon {
+  color: var(--interactive-accent);
+  display: flex;
+}
+
+.memoria-board-picker-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.memoria-board-picker-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.memoria-board-picker-empty {
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 14px 4px;
+}
+
+.modal.memoria-board-new-shell {
+  width: 520px;
+  max-width: 92vw;
+}
+
+.memoria-board-new .setting-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 9px 0;
+  border-top: none;
+}
+
+.memoria-board-new .setting-item-info {
+  margin-right: 0;
+}
+
+.memoria-board-new .setting-item-control {
+  width: 100%;
+  justify-content: flex-start;
+  margin-left: 0;
+}
+
+.memoria-board-new .setting-item-control input[type="text"],
+.memoria-board-new .setting-item-control textarea {
+  width: 100%;
+}
+
+.memoria-board-new textarea {
+  min-height: 96px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.memoria-board-picker-foot,
+.memoria-board-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.modal.memoria-card-modal-shell {
+  width: 620px;
+  max-width: 92vw;
+}
+
+.memoria-card-modal {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.memoria-card-modal .setting-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 9px 0;
+  border-top: none;
+}
+
+.memoria-card-modal .setting-item-info {
+  margin-right: 0;
+}
+
+.memoria-card-modal .setting-item-control {
+  width: 100%;
+  justify-content: flex-start;
+  margin-left: 0;
+}
+
+.memoria-card-modal .setting-item-description {
+  margin-top: 2px;
+}
+
+.memoria-card-modal .setting-item-control input[type="text"],
+.memoria-card-modal .setting-item-control textarea,
+.memoria-card-modal .setting-item-control select {
+  width: 100%;
+}
+
+.memoria-card-seg {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  margin-bottom: 12px;
+}
+
+.memoria-card-seg button {
+  height: 26px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.memoria-card-seg button.is-on {
+  background: var(--background-primary);
+  color: var(--interactive-accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.memoria-card-title-input {
+  width: 100%;
+}
+
+.memoria-card-priority {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.memoria-card-priority-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  box-shadow: none;
+}
+
+.memoria-card-priority-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-card-priority-btn.is-active {
+  border-color: var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.memoria-card-priority-flag {
+  display: flex;
+  align-items: center;
+}
+
+.memoria-card-priority-flag svg {
+  width: 15px;
+  height: 15px;
+}
+
+.memoria-card-priority-btn.is-high .memoria-card-priority-flag {
+  color: var(--color-red);
+}
+
+.memoria-card-priority-btn.is-medium .memoria-card-priority-flag {
+  color: var(--color-yellow);
+}
+
+.memoria-card-priority-btn.is-low .memoria-card-priority-flag {
+  color: var(--color-blue);
+}
+
+.memoria-card-priority-btn.is-none .memoria-card-priority-flag {
+  color: var(--text-faint);
+}
+
+.memoria-card-due-btn {
+  height: 30px;
+  max-width: 100%;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--interactive-accent);
+  font-size: 11.5px;
+  box-shadow: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.memoria-card-due-btn.is-empty {
+  color: var(--text-muted);
+}
+
+.memoria-card-body-input {
+  width: 100%;
+  resize: vertical;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.memoria-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.memoria-card-foot-spacer {
+  flex: 1;
+}
+
+.memoria-confirm-desc {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.memoria-prompt-input {
+  width: 100%;
+}
+
+/* 看板任务在待办里的来源标签 */
+.memoria-task-src.is-board {
+  color: var(--interactive-accent);
+}
+
+/* ==================== 卡片紧凑弹窗（参考图 2） ==================== */
+.modal.memoria-card-editor-shell {
+  width: 520px;
+  max-width: calc(100vw - 40px);
+}
+
+.memoria-card-editor-shell .modal-header-button {
+  display: none;
+}
+
+.memoria-card-editor .memoria-hidden {
+  display: none !important;
+}
+
+.memoria-card-editor {
+  overflow-x: hidden;
+  padding-top: 2px;
+}
+
+.memoria-card-editor-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+
+.memoria-card-editor-check {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  cursor: pointer;
+}
+
+.memoria-card-editor-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: #4b8df8;
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.memoria-card-editor-date:hover {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-card-editor-date.is-empty {
+  color: var(--text-muted);
+}
+
+.memoria-card-editor-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+}
+
+.memoria-card-editor-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.memoria-card-editor-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.memoria-card-editor-flag:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+
+.memoria-card-editor-flag.is-high {
+  color: #e5534b;
+}
+
+.memoria-card-editor-flag.is-medium {
+  color: #df9b3a;
+}
+
+.memoria-card-editor-flag.is-low {
+  color: #4f8ef7;
+}
+
+.memoria-card-editor-title {
+  width: 100%;
+  padding: 2px 0 8px;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-normal);
+  font-size: 19px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.memoria-card-editor-title:focus {
+  outline: none;
+  box-shadow: none !important;
+}
+
+.memoria-card-editor-body {
+  width: 100%;
+  min-height: 170px;
+  max-height: 45vh;
+  padding: 2px 0 10px;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-normal);
+  font-size: 14px;
+  line-height: 1.65;
+  resize: none;
+}
+
+.memoria-card-editor-body:focus {
+  outline: none;
+  box-shadow: none !important;
+}
+
+.memoria-card-editor-title::placeholder,
+.memoria-card-editor-body::placeholder {
+  color: var(--text-faint);
+}
+
+.memoria-card-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.memoria-card-editor-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.memoria-card-editor-list-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-card-editor-list-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.memoria-card-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.memoria-card-editor-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.memoria-card-editor-icon-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
