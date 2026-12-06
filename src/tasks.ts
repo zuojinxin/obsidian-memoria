@@ -175,6 +175,28 @@ export function formatDueToken(
   return out;
 }
 
+/** 到期日的短标签：今天 / 明天 / 昨天 / 后天 / 12月7日 */
+export function formatDueDay(date: string | null, now: Date = new Date()): string {
+  if (!date) return "";
+  const shift = (days: number) =>
+    fmtDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + days));
+  if (date === shift(0)) return "今天";
+  if (date === shift(1)) return "明天";
+  if (date === shift(-1)) return "昨天";
+  if (date === shift(2)) return "后天";
+  const [, month, day] = date.split("-");
+  return `${Number(month)}月${Number(day)}日`;
+}
+
+/** 到期日相对今天的天数差：负数=已逾期，0=今天 */
+export function dueDayOffset(date: string | null, now: Date = new Date()): number | null {
+  if (!date) return null;
+  const [y, m, d] = date.split("-").map(Number);
+  const target = new Date(y, (m ?? 1) - 1, d ?? 1).getTime();
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return Math.round((target - base) / 86400000);
+}
+
 /** 取一行任务原文里的到期日与重复规则 */
 export function taskMeta(raw: string): {
   due: string | null;

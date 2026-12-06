@@ -181,6 +181,22 @@ export function parseBoard(path: string, content: string): Board | null {
   return { path, name, doneColumn, columns };
 }
 
+/** 在列里按内容定位卡片下标。
+ *  弹窗打开期间文件可能被外部（OneDrive 同步 / 手动编辑）改动，
+ *  继续按下标写回会改错卡片，所以先按内容找，找不到再按下标兜底。 */
+export function findCardIndex(col: BoardColumn, card: BoardCard): number {
+  const body = card.body.join("\n");
+  const exact = col.cards.findIndex(
+    (c) =>
+      c.type === card.type &&
+      c.raw === card.raw &&
+      c.checked === card.checked &&
+      c.body.join("\n") === body
+  );
+  if (exact >= 0) return exact;
+  return col.cards.findIndex((c) => c.type === card.type && c.raw === card.raw);
+}
+
 export function serializeBoard(board: Board): string {
   const fm = [
     "---",
@@ -445,12 +461,85 @@ export class BoardStore {
     await this.write(board);
   }
 
+  /** 按卡片内容定位后更新（弹窗打开期间文件可能被外部改动） */
+  async updateCardByRef(
+    path: string,
+    columnName: string,
+    ref: BoardCard,
+    patch: Partial<BoardCard>
+  ): Promise<void> {
+    const board = await this.getBoard(path);
+    if (!board) throw new Error("看板文件不存在");
+    const col = board.columns.find((c) => c.name === columnName);
+    if (!col) throw new Error("列不存在");
+    const index = findCardIndex(col, ref);
+    if (index < 0) throw new Error("卡片已被改动，请重新打开");
+    col.cards[index] = { ...col.cards[index], ...patch };
+    await this.write(board);
+  }
+
+  /** 一次写回：改内容 + 按需勾选搬运。
+   *  弹窗保存时勾选状态和文本可能一起变，分两次写会「先改内容、再按旧内容找卡片」找不到，
+   *  所以在同一份 board 上一次做完。 */
+  async saveCardByRef(
+    path: string,
+    columnName: string,
+    ref: BoardCard,
+    patch: Partial<BoardCard>,
+    options?: { applyChecked?: boolean }
+  ): Promise<void> {
+    const board = await this.getBoard(path);
+    if (!board) throw new Error("看板文件不存在");
+    const col = board.columns.find((c) => c.name === columnName);
+    if (!col) throw new Error("列不存在");
+    const index = findCardIndex(col, ref);
+    if (index < 0) throw new Error("卡片已被改动，请重新打开");
+    col.cards[index] = { ...col.cards[index], ...patch };
+    if (options?.applyChecked) {
+      this.applyChecked(board, col, index, !!col.cards[index].checked);
+    }
+    await this.write(board);
+  }
+
   async deleteCard(path: string, columnName: string, index: number): Promise<void> {
     const board = await this.getBoard(path);
     if (!board) throw new Error("看板文件不存在");
     const col = board.columns.find((c) => c.name === columnName);
     if (!col) return;
     col.cards.splice(index, 1);
+    await this.write(board);
+  }
+
+  /** 按卡片内容定位后删除 */
+  async deleteCardByRef(
+    path: string,
+    columnName: string,
+    ref: BoardCard
+  ): Promise<void> {
+    const board = await this.getBoard(path);
+    if (!board) throw new Error("看板文件不存在");
+    const col = board.columns.find((c) => c.name === columnName);
+    if (!col) return;
+    const index = findCardIndex(col, ref);
+    if (index < 0) throw new Error("卡片已被改动，请重新打开");
+    col.cards.splice(index, 1);
+    await this.write(board);
+  }
+
+  /** 按卡片内容定位后勾选 / 取消勾选（含完成列搬运） */
+  async setCardCheckedByRef(
+    path: string,
+    columnName: string,
+    ref: BoardCard,
+    checked: boolean
+  ): Promise<void> {
+    const board = await this.getBoard(path);
+    if (!board) throw new Error("看板文件不存在");
+    const col = board.columns.find((c) => c.name === columnName);
+    if (!col) throw new Error("列不存在");
+    const index = findCardIndex(col, ref);
+    if (index < 0) throw new Error("卡片已被改动，请重新打开");
+    this.applyChecked(board, col, index, checked);
     await this.write(board);
   }
 
@@ -493,24 +582,35 @@ export class BoardStore {
       }
     }
     if (!foundCol || foundIdx < 0) throw new Error("卡片不存在");
-    const card = foundCol.cards[foundIdx];
+    this.applyChecked(board, foundCol, foundIdx, checked);
+    await this.write(board);
+  }
+
+  /** 勾选状态变更 + 完成列搬运（列内下标版） */
+  private applyChecked(
+    board: Board,
+    col: BoardColumn,
+    index: number,
+    checked: boolean
+  ): void {
+    const card = col.cards[index];
+    if (!card) return;
     card.checked = checked;
 
-    if (checked && board.doneColumn && foundCol.name !== board.doneColumn) {
+    if (checked && board.doneColumn && col.name !== board.doneColumn) {
       const done = board.columns.find((c) => c.name === board.doneColumn);
       if (done) {
-        foundCol.cards.splice(foundIdx, 1);
+        col.cards.splice(index, 1);
         done.cards.push(card);
       }
-    } else if (!checked && board.doneColumn && foundCol.name === board.doneColumn) {
+    } else if (!checked && board.doneColumn && col.name === board.doneColumn) {
       // 取消勾选：从完成列挪回第一块非完成列，别让未完成任务留在「已完成」
       const back = board.columns.find((c) => c.name !== board.doneColumn);
       if (back) {
-        foundCol.cards.splice(foundIdx, 1);
+        col.cards.splice(index, 1);
         back.cards.unshift(card);
       }
     }
-    await this.write(board);
   }
 
   /** 把看板里的任务卡转成 ParsedTask（复用现有解析 / 分桶 / 提醒） */
