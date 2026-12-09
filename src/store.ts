@@ -3,7 +3,7 @@
 // 追加新 memo、删除、编辑、置顶/收藏
 
 import { App, TFile, normalizePath } from "obsidian";
-import { Memo, MemoriaSettings, PIN_TAG, STAR_TAG } from "./types";
+import { Memo, MemoDue, MemoriaSettings, PIN_TAG, STAR_TAG } from "./types";
 import {
   parseFile,
   stripMemoTags,
@@ -11,6 +11,7 @@ import {
   fmtDate,
   fmtTime,
   fmtWeekday,
+  writeMemoDue,
 } from "./parser";
 import { t } from "./i18n";
 import {
@@ -154,9 +155,14 @@ export class MemoStore {
   }
 
   /** 创建一条新 memo */
-  async addMemo(content: string, when: Date = new Date()): Promise<void> {
+  async addMemo(
+    content: string,
+    when: Date = new Date(),
+    due: MemoDue | null = null
+  ): Promise<void> {
     content = content.trim();
     if (!content) return;
+    const body = writeMemoDue(content, due);
 
     const year = when.getFullYear().toString();
     const dateStr = fmtDate(when);
@@ -171,7 +177,7 @@ export class MemoStore {
     if (!file) {
       const initial = `# ${year}\n\n## ${dateStr} ${weekday}\n\n${renderMemo(
         timeStr,
-        content
+        body
       )}\n\n`;
       await this.app.vault.create(filePath, initial);
     } else {
@@ -182,7 +188,7 @@ export class MemoStore {
         dateStr,
         weekday,
         timeStr,
-        content
+        body
       );
       await this.app.vault.modify(file, next);
     }
@@ -191,7 +197,11 @@ export class MemoStore {
   }
 
   /** Reparse before editing: timestamp, date and content must still match. */
-  async editMemo(memo: Memo, newContent: string): Promise<void> {
+  async editMemo(
+    memo: Memo,
+    newContent: string,
+    due?: MemoDue | null
+  ): Promise<void> {
     newContent = newContent.trim();
     if (!newContent) return;
     const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
@@ -199,8 +209,12 @@ export class MemoStore {
     const raw = await this.app.vault.read(file);
     const lines = raw.split(/\r?\n/);
     const [s, e] = this.locateMemo(memo, raw).range;
+    const effectiveDue = due === undefined ? memo.due ?? null : due;
 
-    const rendered = renderMemo(memo.time, newContent).split("\n");
+    const rendered = renderMemo(
+      memo.time,
+      writeMemoDue(newContent, effectiveDue)
+    ).split("\n");
     lines.splice(s, e - s + 1, ...rendered);
     await this.app.vault.modify(file, lines.join("\n"));
     await this.reloadFile(file);
@@ -384,7 +398,8 @@ export class MemoStore {
   async editMemoDateTime(
     memo: Memo,
     newDateTime: Date,
-    newContent?: string
+    newContent?: string,
+    due?: MemoDue | null
   ): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(memo.file) as TFile | null;
     if (!file) {
@@ -396,6 +411,12 @@ export class MemoStore {
     if (!content) {
       throw new Error(t("error.emptyContent"));
     }
+    const effectiveDue = due === undefined ? memo.due ?? null : due;
+    const dueChanged =
+      (effectiveDue?.date ?? null) !== (memo.due?.date ?? null) ||
+      (effectiveDue?.time ?? null) !== (memo.due?.time ?? null) ||
+      (effectiveDue?.reminder ?? null) !== (memo.due?.reminder ?? null) ||
+      (effectiveDue?.repeat ?? null) !== (memo.due?.repeat ?? null);
 
     // ---- 计算目标参数 ----
     const newYear = newDateTime.getFullYear().toString();
@@ -403,11 +424,12 @@ export class MemoStore {
     const newTime = fmtTime(newDateTime);
     const newWeekday = fmtWeekday(newDateTime);
 
-    // 如果年/日/时/分都没变，且内容也没变 → 什么都不做
+    // 如果年/日/时/分都没变，且内容/到期信息也没变 → 什么都不做
     if (
       newDate === memo.date &&
       newTime === memo.time &&
-      content === memo.content
+      content === memo.content &&
+      !dueChanged
     ) {
       return;
     }
@@ -444,6 +466,7 @@ export class MemoStore {
 
     // Same-file moves are assembled in memory and written once.
     const sameFile = newFilePath === file.path;
+    const body = writeMemoDue(content, effectiveDue);
 
     if (sameFile) {
       const next = this.insertMemoIntoYear(
@@ -452,7 +475,7 @@ export class MemoStore {
         newDate,
         newWeekday,
         newTime,
-        content
+        body
       );
       if (await this.app.vault.read(file) !== oldRaw) throw new Error(t("error.fileChanged"));
       await this.app.vault.modify(file, next);
@@ -465,7 +488,7 @@ export class MemoStore {
       if (!target) {
         const initial =
           `# ${newYear}\n\n## ${newDate} ${newWeekday}\n\n` +
-          `${renderMemo(newTime, content)}\n\n`;
+          `${renderMemo(newTime, body)}\n\n`;
         await this.app.vault.create(newFilePath, initial);
       } else {
         const targetRaw = await this.app.vault.read(target);
@@ -475,7 +498,7 @@ export class MemoStore {
           newDate,
           newWeekday,
           newTime,
-          content
+          body
         );
         await this.app.vault.modify(target, next);
       }

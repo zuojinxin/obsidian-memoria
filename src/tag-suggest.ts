@@ -4,7 +4,7 @@
 //          + 当前 Memoria 的标签（已包含在内）
 
 import { App, getAllTags, setIcon } from "obsidian";
-import { replaceTextareaRange } from "./textarea-utils";
+import { replaceTextareaRange, TextEditorLike } from "./textarea-utils";
 
 export class TagSuggest {
   private dropdown: HTMLElement | null = null;
@@ -22,7 +22,7 @@ export class TagSuggest {
   private static CACHE_TTL_MS = 30_000;
   private metaChangeRef: { unref: () => void } | null = null;
 
-  constructor(private app: App, private textarea: HTMLTextAreaElement) {
+  constructor(private app: App, private textarea: TextEditorLike) {
     this.textarea.addEventListener("input", this.handleInput);
     this.textarea.addEventListener("keydown", this.handleKeydown, true);
     this.textarea.addEventListener("blur", this.handleBlur);

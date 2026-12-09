@@ -5,8 +5,9 @@
 import { ItemView, WorkspaceLeaf, setIcon } from "obsidian";
 import { MemoStore } from "./store";
 import { VIEW_TYPE_MEMORIA_YEAR, MemoriaSettings } from "./types";
-import { openMemoriaView } from "./workspace";
+import { openMemoriaViewInLeaf } from "./workspace";
 import { MemoriaView } from "./view";
+import { createBackButton } from "./view-back";
 import { t } from "./i18n";
 
 /** 星期几简称，走 i18n（中: 日一二三四五六 / 英: SMTWTFS） */
@@ -61,9 +62,11 @@ export class YearPanoramaView extends ItemView {
       dayMap.set(m.date, (dayMap.get(m.date) ?? 0) + 1);
     }
 
-    // ========== 顶栏：年份（左） + 切换（右） ==========
+    // ========== 顶栏：返回 + 年份（左） + 切换（右） ==========
     const header = container.createDiv({ cls: "memoria-year-header" });
-    header.createDiv({
+    const heading = header.createDiv({ cls: "memoria-year-heading" });
+    createBackButton(this.app, this.leaf, heading);
+    heading.createDiv({
       cls: "memoria-year-title",
       text: String(this.displayYear),
     });
@@ -204,7 +207,7 @@ export class YearPanoramaView extends ItemView {
    *    侧栏月历点日期的同一套 filter.date 机制，才能真正筛出该日笔记。
    */
   private async jumpToDate(date: string): Promise<void> {
-    const leaf = await openMemoriaView(this.app, this.settings);
+    const leaf = await openMemoriaViewInLeaf(this.app, this.leaf);
 
     const view = leaf.view;
     if (view instanceof MemoriaView) {

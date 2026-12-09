@@ -41,3 +41,24 @@ export async function openMemoriaView(
     if (pendingOpens.get(workspace) === opening) pendingOpens.delete(workspace);
   }
 }
+
+/**
+ * 在指定标签页里打开 Memoria（A 类交互）。
+ * 已有 Memoria 页则聚焦它，并把当前辅助页关掉；没有则原地替换当前标签页。
+ */
+export async function openMemoriaViewInLeaf(
+  app: App,
+  leaf: WorkspaceLeaf
+): Promise<WorkspaceLeaf> {
+  const workspace = app.workspace;
+  const existing = workspace.getLeavesOfType(VIEW_TYPE_MEMORIA)[0];
+  if (existing) {
+    workspace.setActiveLeaf(existing, { focus: true });
+    await workspace.revealLeaf(existing);
+    if (existing !== leaf) await leaf.detach();
+    return existing;
+  }
+  await leaf.setViewState({ type: VIEW_TYPE_MEMORIA, active: true });
+  await workspace.revealLeaf(leaf);
+  return leaf;
+}

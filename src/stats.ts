@@ -10,7 +10,8 @@ import {
 import type { MemoStore } from "./store";
 import { t, getCurrentLocale } from "./i18n";
 import { MemoriaView } from "./view";
-import { openMemoriaView } from "./workspace";
+import { openMemoriaViewInLeaf } from "./workspace";
+import { createBackButton } from "./view-back";
 
 export class StatsView extends ItemView {
   private memos: Memo[] = [];
@@ -56,6 +57,7 @@ export class StatsView extends ItemView {
     contentEl.empty();
 
     const titleEl = contentEl.createDiv({ cls: "mstat-pagetitle" });
+    createBackButton(this.app, this.leaf, titleEl);
     titleEl.createSpan({ cls: "mstat-pagetitle-icon", text: "📊" });
     titleEl.createSpan({
       cls: "mstat-pagetitle-text",
@@ -202,7 +204,7 @@ export class StatsView extends ItemView {
   }
 
   private async jumpToDate(date: string): Promise<void> {
-    const leaf = await openMemoriaView(this.app, this.settings);
+    const leaf = await openMemoriaViewInLeaf(this.app, this.leaf);
     if (leaf.view instanceof MemoriaView) leaf.view.focusOnDate(date);
   }
 

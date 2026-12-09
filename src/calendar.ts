@@ -118,7 +118,7 @@ export function renderCalendar(
           (key === activeDate ? " is-active" : ""),
       });
       const tips = [key];
-      if (count > 0) tips.push(t("calendar.dayCount", { date: key, n: count }));
+      if (count > 0) tips.push(t("calendar.dayCount", { n: count }));
       if (due > 0) tips.push(`${t("agenda.dueThatDay")} ${due}`);
       cell.setAttr("title", tips.join(" · "));
       cell.createDiv({ cls: "memoria-cal-num", text: String(day) });

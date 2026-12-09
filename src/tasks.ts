@@ -2,8 +2,8 @@
 // 把 memo 正文里的 `- [ ]` / `- [x]` 拆成一条条任务，并从文本里解析
 // 到期日（📅 / 📆）、到期时间（⏰）与优先级（🔺⏫🔼🔽⏬，兼容 Obsidian Tasks 语法）。
 
-import { Memo } from "./types";
-import { fmtDate } from "./parser";
+import { Memo, PIN_TAG, RESERVED_TAGS, STAR_TAG } from "./types";
+import { extractTags, fmtDate, stripMemoTags } from "./parser";
 
 export type TaskPriority = "highest" | "high" | "medium" | "low" | "lowest" | "none";
 
@@ -32,6 +32,10 @@ export interface ParsedTask {
   repeat: string | null;
   /** 优先级 */
   priority: TaskPriority;
+  /** 任务行是否带 #置顶 */
+  isPinned: boolean;
+  /** 任务行是否带 #收藏 */
+  isStarred: boolean;
 }
 
 /** 任务行：允许 - * + 三种列表符号，允许前置缩进 */
@@ -98,7 +102,10 @@ export function parseTasks(memo: Memo): ParsedTask[] {
         break;
       }
     }
-    const text = stripTaskMarkers(rawText);
+    const text = stripTaskMarkers(
+      stripMemoTags(rawText, RESERVED_TAGS).text
+    );
+    const taskTags = extractTags(rawText);
     out.push({
       memo,
       text: text || "（无内容）",
@@ -112,6 +119,8 @@ export function parseTasks(memo: Memo): ParsedTask[] {
       reminder: rawText.match(REMIND_RE)?.[1] ?? null,
       repeat: rawText.match(REPEAT_RE)?.[1] ?? null,
       priority,
+      isPinned: taskTags.includes(PIN_TAG),
+      isStarred: taskTags.includes(STAR_TAG),
     });
   }
   return out;

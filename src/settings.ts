@@ -240,6 +240,22 @@ export class MemoriaSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName(t("settings.boardOpenMode.name"))
+      .setDesc(t("settings.boardOpenMode.desc"))
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("current", t("settings.boardOpenMode.current"))
+          .addOption("reuse", t("settings.boardOpenMode.reuse"))
+          .addOption("new", t("settings.boardOpenMode.new"))
+          .setValue(this.plugin.settings.boardOpenMode)
+          .onChange(async (value) => {
+            if (value !== "current" && value !== "reuse" && value !== "new") return;
+            this.plugin.settings.boardOpenMode = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName(t("settings.heading.newFeatures"))
       .setHeading();
 
@@ -295,16 +311,6 @@ export class MemoriaSettingTab extends PluginSettingTab {
           this.plugin.settings.enableMoodColoring = v;
           await this.plugin.saveSettings();
           this.plugin.store.notifyChange();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName(t("settings.smartReview.name"))
-      .setDesc(t("settings.smartReview.desc"))
-      .addToggle((tg) =>
-        tg.setValue(this.plugin.settings.enableSmartReview).onChange(async (v) => {
-          this.plugin.settings.enableSmartReview = v;
-          await this.plugin.saveSettings();
         })
       );
 

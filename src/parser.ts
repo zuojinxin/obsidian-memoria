@@ -1,9 +1,55 @@
 // ================= Memo 解析器 =================
 // 负责把 YYYY.md 文件解析成 Memo[]，以及把 Memo 序列化回文件
 
-import { Memo, PIN_TAG, STAR_TAG } from "./types";
+import { Memo, MemoDue, PIN_TAG, STAR_TAG } from "./types";
 
 const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const MEMO_DUE_MARKER_RE =
+  /\n?<!--\s*memoria-memo-due:([\s\S]*?)-->\s*$/;
+
+/** 读取 memo 末尾的卡片级到期标记，并把标记从正文中剥离。 */
+export function extractMemoDue(raw: string): {
+  content: string;
+  due: MemoDue | null;
+} {
+  const match = raw.match(MEMO_DUE_MARKER_RE);
+  if (!match) return { content: raw.trimEnd(), due: null };
+  const content = raw.slice(0, match.index).trimEnd();
+  try {
+    const data = JSON.parse(match[1].trim()) as Record<string, unknown>;
+    const date = typeof data.date === "string" ? data.date : "";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { content, due: null };
+    const time =
+      typeof data.time === "string" && /^\d{2}:\d{2}$/.test(data.time)
+        ? data.time
+        : null;
+    return {
+      content,
+      due: {
+        date,
+        time,
+        reminder:
+          typeof data.reminder === "string" ? data.reminder : null,
+        repeat: typeof data.repeat === "string" ? data.repeat : null,
+      },
+    };
+  } catch {
+    return { content, due: null };
+  }
+}
+
+/** 把卡片级到期信息写成 memo 末尾的隐藏标记。 */
+export function writeMemoDue(content: string, due?: MemoDue | null): string {
+  const clean = extractMemoDue(content).content;
+  if (!due?.date) return clean;
+  const payload = JSON.stringify({
+    date: due.date,
+    time: due.time ?? null,
+    reminder: due.reminder ?? null,
+    repeat: due.repeat ?? null,
+  });
+  return `${clean}${clean ? "\n" : ""}<!-- memoria-memo-due:${payload} -->`;
+}
 
 /**
  * 解析一个 md 文件内容，抽出所有 memo。
@@ -79,7 +125,9 @@ export function parseFile(filePath: string, raw: string): Memo[] {
       while (bodyLines.length && bodyLines[0].trim() === "") bodyLines.shift();
       while (bodyLines.length && bodyLines[bodyLines.length - 1].trim() === "")
         bodyLines.pop();
-      const content = bodyLines.join("\n");
+      const rawContent = bodyLines.join("\n");
+      const parsedDue = extractMemoDue(rawContent);
+      const content = parsedDue.content;
       const datetime = parseLocalDateTime(currentDate, time);
       const tags = extractTags(content);
       const hasImage = detectImage(content);
@@ -94,6 +142,7 @@ export function parseFile(filePath: string, raw: string): Memo[] {
         time,
         datetime,
         content,
+        due: parsedDue.due,
         tags,
         hasImage,
         hasLink,

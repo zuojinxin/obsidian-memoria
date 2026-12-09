@@ -1,12 +1,12 @@
 // ================= 到期时间选择器（Memoria+） =================
-// 面板结构固定，不做"展开一项把下面全推下去"的下拉：
-//   快捷预设 → 舞台（日期 | 时间 分段切换）→ 当前值摘要 → 提醒 / 重复 chip → 底部按钮
+// 回到用户更顺手的「上一版」交互：
+//   快捷预设 → 日历 → 时间 / 提醒 / 重复三行 → 底部确认
+// 时间行点开后在原位展开时间列表；不再用「日期/时间」分段和一堆 chip。
 // 只负责「选」，写入文本由调用方处理：
 //   📅 2026-12-08 ⏰ 09:00 🔔 提前1天 🔁 每周
 
 import { setIcon } from "obsidian";
 import { t } from "./i18n";
-import { formatDueDay } from "./tasks";
 import { openPopover, PopoverApi } from "./popover";
 
 export interface DueValue {
@@ -43,6 +43,14 @@ function normalizeTime(raw: string): string | null {
   return `${pad(h)}:${pad(mi)}`;
 }
 
+/** 把 HH:mm 转成当天分钟数，便于在半小时列表里找最近项 */
+function parseTimeToMinutes(raw: string): number | null {
+  const normalized = normalizeTime(raw);
+  if (!normalized) return null;
+  const [h, m] = normalized.split(":").map(Number);
+  return h * 60 + m;
+}
+
 const WEEK_LABELS = () => [
   t("weekday.0"),
   t("weekday.1"),
@@ -62,18 +70,15 @@ function timeSlots(): string[] {
   return out;
 }
 
-/** 常用时间：点一下就到，不用在 48 格里翻 */
-const QUICK_TIMES = ["09:00", "12:00", "15:00", "18:00", "21:00"];
-
-/** 提醒：value 写进文件（中文保持可读），label 是 chip 上的短文案 */
+/** 提醒：value 写进文件（中文保持可读），label 是列表里的文案 */
 const REMIND_OPTIONS = () => [
-  { value: "准时", label: t("duePicker.chip.onTime") },
-  { value: "提前5分钟", label: t("duePicker.chip.m5") },
-  { value: "提前15分钟", label: t("duePicker.chip.m15") },
-  { value: "提前30分钟", label: t("duePicker.chip.m30") },
-  { value: "提前1小时", label: t("duePicker.chip.h1") },
-  { value: "提前1天", label: t("duePicker.chip.d1") },
-  { value: "提前3天", label: t("duePicker.chip.d3") },
+  { value: "准时", label: t("duePicker.remind.onTime") },
+  { value: "提前5分钟", label: t("duePicker.remind.m5") },
+  { value: "提前15分钟", label: t("duePicker.remind.m15") },
+  { value: "提前30分钟", label: t("duePicker.remind.m30") },
+  { value: "提前1小时", label: t("duePicker.remind.h1") },
+  { value: "提前1天", label: t("duePicker.remind.d1") },
+  { value: "提前3天", label: t("duePicker.remind.d3") },
 ];
 
 /** 重复：value 写进文件 */
@@ -82,7 +87,7 @@ const REPEAT_OPTIONS = () => [
   { value: "每周", label: t("duePicker.repeat.weekly") },
   { value: "每月", label: t("duePicker.repeat.monthly") },
   { value: "每年", label: t("duePicker.repeat.yearly") },
-  { value: "每周工作日", label: t("duePicker.chip.weekday") },
+  { value: "每周工作日", label: t("duePicker.repeat.weekday") },
 ];
 
 function labelOf(
@@ -104,38 +109,29 @@ export function openDuePicker(opts: {
   const todayKey = fmtDate(today);
 
   const state: DueValue = {
-    // 打开面板默认选中今天（与主流待办 App 一致），用户不用先手动点今天
+    // 打开面板默认选中今天，用户不用先手动点今天
     date: opts.initial.date ?? todayKey,
     time: opts.initial.time,
     reminder: opts.initial.reminder,
     repeat: opts.initial.repeat,
   };
 
-  let stage: "date" | "time" = "date";
   let monthCursor = state.date
     ? parseDate(state.date)
     : new Date(today.getFullYear(), today.getMonth(), 1);
   monthCursor = new Date(monthCursor.getFullYear(), monthCursor.getMonth(), 1);
 
-  // 骨架元素引用：build 里创建，sync 里更新
+  let expanded: "time" | "remind" | "repeat" | null = null;
   let api: PopoverApi | null = null;
-  let dateNav!: HTMLElement;
-  let monthLabel!: HTMLElement;
-  let timeEdit!: HTMLElement;
-  let timeInput!: HTMLInputElement;
-  let segDate!: HTMLButtonElement;
-  let segTime!: HTMLButtonElement;
-  let stageBody!: HTMLElement;
-  let summary!: HTMLElement;
-  let optRows!: HTMLElement;
+  let calendarHost!: HTMLElement;
+  let rowsHost!: HTMLElement;
   const presetButtons: Array<{ el: HTMLElement; key: string }> = [];
 
   const sync = () => {
-    renderStage();
-    renderSummary();
-    renderOptionRows();
+    renderCalendar();
+    renderRows();
     for (const p of presetButtons) p.el.toggleClass("is-active", p.key === state.date);
-    api?.reposition();
+    window.setTimeout(() => api?.reposition(), 0);
   };
 
   const apply = (value: DueValue | null) => {
@@ -144,43 +140,47 @@ export function openDuePicker(opts: {
   };
 
   const clearAll = () => {
-    // 没了日期，时间 / 提醒 / 重复也失去意义，一起清掉
     state.date = null;
     state.time = null;
     state.reminder = null;
     state.repeat = null;
   };
 
-  /* ---------------- 舞台 ---------------- */
-  function renderStage(): void {
-    const isDate = stage === "date";
-    dateNav.toggleClass("memoria-hidden", !isDate);
-    timeEdit.toggleClass("memoria-hidden", isDate);
-    segDate.toggleClass("is-active", isDate);
-    segTime.toggleClass("is-active", !isDate);
-    segDate.setAttribute("aria-pressed", String(isDate));
-    segTime.setAttribute("aria-pressed", String(!isDate));
-
-    const focused = activeDocument.activeElement;
-    if (focused !== timeInput) timeInput.value = state.time ?? "";
-
-    stageBody.empty();
-    if (isDate) renderCalendar(stageBody);
-    else renderTimeGrid(stageBody);
-  }
-
-  function renderCalendar(parent: HTMLElement): void {
-    monthLabel.setText(
-      t("duePicker.monthLabel", {
+  /* ---------------- 日历 ---------------- */
+  function renderCalendar(): void {
+    calendarHost.empty();
+    const head = calendarHost.createDiv({ cls: "memoria-dp-cal-head" });
+    const prevBtn = head.createEl("button", {
+      cls: "memoria-dp-nav",
+      attr: { type: "button", "aria-label": "上个月" },
+    });
+    setIcon(prevBtn, "chevron-left");
+    head.createDiv({
+      cls: "memoria-dp-month",
+      text: t("duePicker.monthLabel", {
         year: String(monthCursor.getFullYear()),
         month: String(monthCursor.getMonth() + 1),
-      })
-    );
-    const weekHead = parent.createDiv({ cls: "memoria-dp-week" });
+      }),
+    });
+    const nextBtn = head.createEl("button", {
+      cls: "memoria-dp-nav",
+      attr: { type: "button", "aria-label": "下个月" },
+    });
+    setIcon(nextBtn, "chevron-right");
+    prevBtn.addEventListener("click", () => {
+      monthCursor = new Date(monthCursor.getFullYear(), monthCursor.getMonth() - 1, 1);
+      sync();
+    });
+    nextBtn.addEventListener("click", () => {
+      monthCursor = new Date(monthCursor.getFullYear(), monthCursor.getMonth() + 1, 1);
+      sync();
+    });
+
+    const weekHead = calendarHost.createDiv({ cls: "memoria-dp-week" });
     for (const w of WEEK_LABELS())
       weekHead.createDiv({ cls: "memoria-dp-wday", text: w });
 
-    const grid = parent.createDiv({ cls: "memoria-dp-grid" });
+    const grid = calendarHost.createDiv({ cls: "memoria-dp-grid" });
     const first = new Date(monthCursor.getFullYear(), monthCursor.getMonth(), 1);
     const startDow = first.getDay();
     const daysInMonth = new Date(
@@ -238,182 +238,210 @@ export function openDuePicker(opts: {
     }
   }
 
-  function renderTimeGrid(parent: HTMLElement): void {
-    const quick = parent.createDiv({ cls: "memoria-dp-quick" });
-    const quickItems = [
-      { label: t("duePicker.now"), value: fmtTime(new Date()) },
-      ...QUICK_TIMES.map((v) => ({ label: v, value: v })),
-    ];
-    for (const item of quickItems) {
-      const chip = quick.createEl("button", {
-        cls: "memoria-dp-chip",
-        attr: { type: "button" },
-        text: item.label,
-      });
-      chip.toggleClass("is-active", state.time === item.value);
-      chip.addEventListener("click", () => {
-        state.time = item.value;
-        sync();
-      });
-    }
+  /* ---------------- 时间 / 提醒 / 重复 三行 ---------------- */
+  function renderRows(): void {
+    rowsHost.empty();
 
-    const grid = parent.createDiv({ cls: "memoria-dp-timegrid" });
-    for (const slot of timeSlots()) {
-      const cell = grid.createEl("button", {
-        cls: "memoria-dp-timecell",
-        attr: { type: "button" },
-        text: slot,
-      });
-      cell.toggleClass("is-sel", state.time === slot);
-      cell.addEventListener("click", () => {
-        state.time = slot;
-        sync();
-      });
-    }
-  }
-
-  /* ---------------- 当前值摘要 ---------------- */
-  function renderSummary(): void {
-    summary.empty();
-    const addChip = (
+    const addRow = (
+      section: "time" | "remind" | "repeat",
       icon: string,
       label: string,
-      clearTitle: string,
-      onOpen: (() => void) | null,
-      onClear: () => void
+      value: string,
+      muted: boolean
     ) => {
-      const chip = summary.createDiv({ cls: "memoria-dp-sumchip" });
-      const main = chip.createEl("button", {
-        cls: "memoria-dp-sumchip-main",
-        attr: { type: "button" },
+      const isOpen = expanded === section;
+      const isSetTime = section === "time" && !muted;
+      const row = rowsHost.createDiv({
+        cls: `memoria-dp-legacy-row${isOpen ? " is-open" : ""}${
+          isSetTime ? " is-set" : ""
+        }`,
       });
-      setIcon(main.createSpan({ cls: "memoria-dp-sumchip-icon" }), icon);
-      main.createSpan({ text: label });
-      if (onOpen) main.addEventListener("click", onOpen);
-      const x = chip.createEl("button", {
-        cls: "memoria-dp-sumchip-x",
-        attr: { type: "button", "aria-label": clearTitle, title: clearTitle },
-        text: "×",
+      const main = row.createEl("button", {
+        cls: "memoria-dp-legacy-row-main",
+        attr: { type: "button", "aria-expanded": String(isOpen) },
       });
-      x.addEventListener("click", onClear);
-    };
+      const iconEl = main.createSpan({ cls: "memoria-dp-legacy-row-icon" });
+      setIcon(iconEl, icon);
+      main.createSpan({ cls: "memoria-dp-legacy-row-label", text: label });
+      main.createSpan({
+        cls: `memoria-dp-legacy-row-value${muted ? " is-muted" : ""}`,
+        text: value,
+      });
+      const chevron = main.createSpan({ cls: "memoria-dp-legacy-row-chevron" });
+      setIcon(chevron, isOpen ? "chevron-down" : "chevron-right");
+      main.addEventListener("click", () => {
+        expanded = expanded === section ? null : section;
+        sync();
+      });
 
-    if (state.date) {
-      addChip(
-        "calendar",
-        formatDueDay(state.date, today),
-        t("duePicker.clearDate"),
-        () => {
-          stage = "date";
-          sync();
-        },
-        () => {
-          clearAll();
-          sync();
-        }
-      );
-      if (state.time) {
-        addChip(
-          "clock",
-          state.time,
-          t("duePicker.clearTime"),
-          () => {
-            stage = "time";
-            sync();
+      // 时间已设置时，悬停显示 ×，一键清除；不打开时间列表
+      if (section === "time" && state.time) {
+        const clear = row.createEl("button", {
+          cls: "memoria-dp-legacy-row-clear",
+          attr: {
+            type: "button",
+            "aria-label": t("duePicker.clearTime"),
+            title: t("duePicker.clearTime"),
           },
-          () => {
-            state.time = null;
-            sync();
-          }
-        );
-      } else {
-        const allDay = summary.createDiv({ cls: "memoria-dp-sumchip is-muted" });
-        setIcon(allDay.createSpan({ cls: "memoria-dp-sumchip-icon" }), "sun");
-        allDay.createSpan({ text: t("duePicker.allDayShort") });
+        });
+        setIcon(clear, "x");
+        clear.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          state.time = null;
+          expanded = null;
+          sync();
+        });
       }
-    }
-    if (state.reminder) {
-      addChip(
-        "bell",
-        labelOf(REMIND_OPTIONS(), state.reminder),
-        t("duePicker.clearRemind"),
-        null,
-        () => {
-          state.reminder = null;
-          sync();
-        }
-      );
-    }
-    if (state.repeat) {
-      addChip(
-        "repeat",
-        labelOf(REPEAT_OPTIONS(), state.repeat),
-        t("duePicker.clearRepeat"),
-        null,
-        () => {
-          state.repeat = null;
-          sync();
-        }
-      );
-    }
-    if (!state.date && !state.time && !state.reminder && !state.repeat) {
-      summary.createDiv({ cls: "memoria-dp-summary-empty", text: t("duePicker.none") });
-    }
-  }
 
-  /* ---------------- 提醒 / 重复：chip 一键选，再点一次取消 ---------------- */
-  function renderOptionRows(): void {
-    optRows.empty();
-    const buildRow = (
-      icon: string,
-      label: string,
-      options: Array<{ value: string; label: string }>,
-      get: () => string | null,
-      set: (v: string | null) => void
-    ) => {
-      const row = optRows.createDiv({ cls: "memoria-dp-optrow" });
-      const head = row.createDiv({ cls: "memoria-dp-optrow-head" });
-      setIcon(head.createSpan({ cls: "memoria-dp-optrow-icon" }), icon);
-      head.createSpan({ cls: "memoria-dp-optrow-label", text: label });
-      const chips = row.createDiv({ cls: "memoria-dp-chips" });
-      for (const opt of options) {
-        const active = get() === opt.value;
-        const chip = chips.createEl("button", {
-          cls: "memoria-dp-chip",
-          attr: { type: "button", "aria-pressed": String(active) },
-          text: opt.label,
-        });
-        chip.toggleClass("is-active", active);
-        chip.addEventListener("click", () => {
-          set(active ? null : opt.value);
-          sync();
-        });
-      }
+      if (isOpen && section === "time") renderTimePanel(row);
+      if (isOpen && section === "remind") renderChoicePanel(row, "remind");
+      if (isOpen && section === "repeat") renderChoicePanel(row, "repeat");
     };
-    buildRow(
+
+    addRow(
+      "time",
+      "clock",
+      t("duePicker.timeRow"),
+      state.time ?? "",
+      !state.time
+    );
+    addRow(
+      "remind",
       "bell",
       t("duePicker.remind"),
-      REMIND_OPTIONS(),
-      () => state.reminder,
-      (v) => {
-        state.reminder = v;
-      }
+      state.reminder ? labelOf(REMIND_OPTIONS(), state.reminder) : "",
+      !state.reminder
     );
-    buildRow(
+    addRow(
+      "repeat",
       "repeat",
       t("duePicker.repeat"),
-      REPEAT_OPTIONS(),
-      () => state.repeat,
-      (v) => {
-        state.repeat = v;
-      }
+      state.repeat ? labelOf(REPEAT_OPTIONS(), state.repeat) : "",
+      !state.repeat
     );
+  }
+
+  function renderTimePanel(row: HTMLElement): void {
+    const panel = row.createDiv({ cls: "memoria-dp-legacy-expand memoria-dp-legacy-time" });
+
+    // 手动输入时间，保留上一版的灵活性
+    const inputRow = panel.createDiv({ cls: "memoria-dp-legacy-time-input-row" });
+    const inputIcon = inputRow.createSpan({ cls: "memoria-dp-legacy-row-icon" });
+    setIcon(inputIcon, "clock");
+    const input = inputRow.createEl("input", {
+      cls: "memoria-dp-legacy-time-input",
+      type: "text",
+      attr: {
+        inputmode: "numeric",
+        placeholder: "HH:mm",
+        "aria-label": t("duePicker.timeRow"),
+      },
+    });
+    input.value = state.time ?? "";
+    const commit = () => {
+      const normalized = normalizeTime(input.value);
+      if (normalized) state.time = normalized;
+      else input.value = state.time ?? "";
+    };
+    input.addEventListener("input", () => {
+      const normalized = normalizeTime(input.value);
+      if (normalized) state.time = normalized;
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      commit();
+      input.blur();
+    });
+    input.addEventListener("blur", commit);
+
+    const list = panel.createDiv({ cls: "memoria-dp-legacy-time-scroll" });
+    let selected: HTMLElement | null = null;
+    const fallback = state.time ?? fmtTime(new Date());
+    for (const slot of timeSlots()) {
+      const item = list.createEl("button", {
+        cls: "memoria-dp-legacy-time-item",
+        attr: { type: "button" },
+      });
+      item.createSpan({ text: slot });
+      if (slot === state.time) {
+        item.addClass("is-sel");
+        const check = item.createSpan({ cls: "memoria-dp-legacy-time-check" });
+        setIcon(check, "check");
+        selected = item;
+      }
+      item.addEventListener("click", () => {
+        state.time = slot;
+        expanded = null;
+        sync();
+      });
+    }
+    let scrollTarget: HTMLElement | null = selected;
+    if (!scrollTarget) {
+      const target = parseTimeToMinutes(fallback);
+      if (target != null) {
+        let bestDiff = Number.POSITIVE_INFINITY;
+        for (const el of Array.from(
+          list.querySelectorAll<HTMLElement>(".memoria-dp-legacy-time-item")
+        )) {
+          const minutes = parseTimeToMinutes(el.innerText.trim());
+          if (minutes == null) continue;
+          const diff = Math.abs(minutes - target);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            scrollTarget = el;
+          }
+        }
+      }
+    }
+    window.requestAnimationFrame(() => {
+      if (!scrollTarget?.isConnected) return;
+      const listRect = list.getBoundingClientRect();
+      const itemRect = scrollTarget.getBoundingClientRect();
+      list.scrollTop +=
+        itemRect.top -
+        listRect.top -
+        (list.clientHeight - itemRect.height) / 2;
+    });
+  }
+
+  function renderChoicePanel(
+    row: HTMLElement,
+    kind: "remind" | "repeat"
+  ): void {
+    const panel = row.createDiv({
+      cls: `memoria-dp-legacy-expand memoria-dp-legacy-choice-${kind}`,
+    });
+    const list = panel.createDiv({ cls: "memoria-dp-legacy-choice-scroll" });
+    const options =
+      kind === "remind"
+        ? [{ value: null as string | null, label: t("duePicker.remind.none") }, ...REMIND_OPTIONS()]
+        : [{ value: null as string | null, label: t("duePicker.repeat.none") }, ...REPEAT_OPTIONS()];
+    const current = kind === "remind" ? state.reminder : state.repeat;
+    for (const option of options) {
+      const item = list.createEl("button", {
+        cls: "memoria-dp-legacy-choice-item",
+        attr: { type: "button" },
+      });
+      item.createSpan({ text: option.label });
+      if (option.value === current) {
+        item.addClass("is-sel");
+        const check = item.createSpan({ cls: "memoria-dp-legacy-time-check" });
+        setIcon(check, "check");
+      }
+      item.addEventListener("click", () => {
+        if (kind === "remind") state.reminder = option.value;
+        else state.repeat = option.value;
+        expanded = null;
+        sync();
+      });
+    }
   }
 
   /* ---------------- 骨架 ---------------- */
   openPopover({
     anchor: opts.anchor,
-    cls: "memoria-dp memoria-due-popover",
+    cls: "memoria-dp memoria-due-popover memoria-dp-legacy",
     width: 304,
     gap: 6,
     build: (pop, handle) => {
@@ -432,7 +460,7 @@ export function openDuePicker(opts: {
         b.addEventListener("click", () => {
           state.date = key;
           monthCursor = new Date(when.getFullYear(), when.getMonth(), 1);
-          stage = "date";
+          expanded = null;
           sync();
         });
         presetButtons.push({ el: b, key });
@@ -451,98 +479,20 @@ export function openDuePicker(opts: {
       addPreset("calendar-plus", t("duePicker.week"), dayOffset(7));
       addPreset("moon", t("duePicker.nextMonth"), nextMonthDay());
 
-      // 舞台：日期 / 时间 二选一
-      const stageEl = pop.createDiv({ cls: "memoria-dp-stage" });
-      const head = stageEl.createDiv({ cls: "memoria-dp-stage-head" });
-      const headMain = head.createDiv({ cls: "memoria-dp-head-main" });
+      calendarHost = pop.createDiv({ cls: "memoria-dp-calendar" });
+      rowsHost = pop.createDiv({ cls: "memoria-dp-legacy-rows" });
 
-      dateNav = headMain.createDiv({ cls: "memoria-dp-cal-head" });
-      const prevBtn = dateNav.createEl("button", {
-        cls: "memoria-dp-nav",
-        attr: { type: "button", "aria-label": "上个月" },
-      });
-      setIcon(prevBtn, "chevron-left");
-      monthLabel = dateNav.createDiv({ cls: "memoria-dp-month" });
-      const nextBtn = dateNav.createEl("button", {
-        cls: "memoria-dp-nav",
-        attr: { type: "button", "aria-label": "下个月" },
-      });
-      setIcon(nextBtn, "chevron-right");
-      prevBtn.addEventListener("click", () => {
-        monthCursor = new Date(monthCursor.getFullYear(), monthCursor.getMonth() - 1, 1);
-        sync();
-      });
-      nextBtn.addEventListener("click", () => {
-        monthCursor = new Date(monthCursor.getFullYear(), monthCursor.getMonth() + 1, 1);
-        sync();
-      });
-
-      timeEdit = headMain.createDiv({ cls: "memoria-dp-time-edit" });
-      setIcon(timeEdit.createDiv({ cls: "memoria-dp-time-edit-icon" }), "clock");
-      timeInput = timeEdit.createEl("input", {
-        cls: "memoria-dp-input",
-        type: "text",
-        attr: {
-          inputmode: "numeric",
-          placeholder: "HH:mm",
-          "aria-label": t("duePicker.timeRow"),
-        },
-      });
-      timeInput.addEventListener("input", () => {
-        // 边打边认：即使不按回车直接点「确认」也能带上刚输入的时间
-        const normalized = normalizeTime(timeInput.value);
-        if (normalized) state.time = normalized;
-      });
-      timeInput.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter") return;
-        e.preventDefault();
-        state.time = normalizeTime(timeInput.value) ?? state.time;
-        timeInput.blur();
-        sync();
-      });
-      timeInput.addEventListener("blur", () => {
-        // 只回写输入框，不重渲染：否则紧接着的那次点击会打在已被移除的元素上
-        state.time = normalizeTime(timeInput.value) ?? state.time;
-        timeInput.value = state.time ?? "";
-      });
-
-      const seg = head.createDiv({ cls: "memoria-dp-seg" });
-      segDate = seg.createEl("button", {
-        cls: "memoria-dp-seg-btn",
-        attr: { type: "button" },
-        text: t("duePicker.tabDate"),
-      });
-      segTime = seg.createEl("button", {
-        cls: "memoria-dp-seg-btn",
-        attr: { type: "button" },
-        text: t("duePicker.tabTime"),
-      });
-      segDate.addEventListener("click", () => {
-        stage = "date";
-        sync();
-      });
-      segTime.addEventListener("click", () => {
-        stage = "time";
-        sync();
-      });
-
-      stageBody = stageEl.createDiv({ cls: "memoria-dp-stage-body" });
-
-      summary = pop.createDiv({ cls: "memoria-dp-summary" });
-      optRows = pop.createDiv({ cls: "memoria-dp-optrows" });
-
-      const foot = pop.createDiv({ cls: "memoria-dp-foot" });
-      const clearBtn = foot.createEl("button", {
-        cls: "memoria-dp-btn",
-        attr: { type: "button" },
-        text: t("duePicker.clear"),
-      });
+      const foot = pop.createDiv({ cls: "memoria-dp-legacy-foot" });
       const okBtn = foot.createEl("button", {
         cls: "memoria-dp-btn mod-cta",
         attr: { type: "button" },
         text: t("duePicker.ok"),
       });
-      clearBtn.addEventListener("click", () => apply(null));
+      const clearBtn = foot.createEl("button", {
+        cls: "memoria-dp-btn",
+        attr: { type: "button" },
+        text: t("duePicker.clear"),
+      });
       okBtn.addEventListener("click", () => {
         if (!state.date) {
           apply(null);
@@ -550,6 +500,7 @@ export function openDuePicker(opts: {
         }
         apply({ ...state });
       });
+      clearBtn.addEventListener("click", () => apply(null));
 
       sync();
     },

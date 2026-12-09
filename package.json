@@ -30,5 +30,10 @@
     "obsidian": "latest",
     "tslib": "2.8.1",
     "typescript": "5.7.2"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.13"
   }
 }

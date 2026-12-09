@@ -1,5 +1,39 @@
 // ================= 类型定义 =================
 
+/** 看板卡片在 Memoria 视图中的来源信息 */
+export interface BoardCardMeta {
+  boardPath: string;
+  boardName: string;
+  column: string;
+  type: "task" | "note";
+  raw: string;
+  checked: boolean;
+  body: string[];
+  /** 卡片创建时间（ISO），优先用于任务卡顶部的创建时间 */
+  created?: string;
+  /** 卡片级到期日（yyyy-MM-dd）；一张卡片只有一个时间，卡内任务共享 */
+  due?: string | null;
+  /** 卡片级到期时间（HH:mm） */
+  dueTime?: string | null;
+  /** 卡片级提醒：准时 / 提前1天 等 */
+  reminder?: string | null;
+  /** 卡片级重复规则 */
+  repeat?: string | null;
+  /** 是否来自看板归档区；归档卡仍会出现在全部笔记 / 历史中 */
+  archived?: boolean;
+}
+
+export interface MemoDue {
+  /** yyyy-MM-dd */
+  date: string;
+  /** HH:mm；null 表示只到日期（全天） */
+  time?: string | null;
+  /** 提醒：准时 / 提前1天 等 */
+  reminder?: string | null;
+  /** 重复规则 */
+  repeat?: string | null;
+}
+
 /** 单条 memo 记录 */
 export interface Memo {
   /** 所在文件路径，如 "Memoria/2026.md" */
@@ -12,6 +46,8 @@ export interface Memo {
   datetime: Date;
   /** 正文（不含时间前缀） */
   content: string;
+  /** 卡片级到期信息（一张 memo 卡片只有一个到期时间） */
+  due?: MemoDue | null;
   /** 从正文中解析出来的标签 */
   tags: string[];
   /** 是否包含图片 */
@@ -28,6 +64,8 @@ export interface Memo {
   hasClosedTask: boolean;
   /** 在源文件中的行号范围 [startLine, endLine] 0-based */
   range: [number, number];
+  /** 看板卡片来源（普通 Memoria memo 为 undefined） */
+  boardCard?: BoardCardMeta;
 }
 
 export interface MemoriaSettings {
@@ -62,6 +100,8 @@ export interface MemoriaSettings {
   trashMaxItems: number;
   /** v2.0.0: 视图密度。compact = 紧凑模式，每张卡只显示前几行 */
   density: "cozy" | "compact";
+  /** 看板卡片密度。compact = 卡片正文默认折叠到固定行数 */
+  boardDensity: "cozy" | "compact";
   /** v2.4.0: 桌面端输入区与笔记流的阅读宽度。移动端始终自适应。 */
   contentWidth: "focused" | "balanced" | "wide";
   /** v2.0.0: 启用 Vim 快捷键 */
@@ -96,6 +136,19 @@ export interface MemoriaSettings {
    *   "always-visible" → 输入框常驻底部（v2.1.x 及之前的行为）
    *   仅触屏设备生效（hover: none + pointer: coarse），桌面端永远常驻 */
   mobileInputStyle: "fab" | "always-visible";
+  /** 默认收件箱「待办」的手动排序（任务 key 数组）；空 = 按日期 / 优先级自动排序 */
+  inboxTodoOrder?: string[];
+  /** 默认收件箱「已完成」的手动排序 */
+  inboxDoneOrder?: string[];
+  /** 默认收件箱里被归档的完成卡 key；源 memo 仍保留，仅从收件箱隐藏 */
+  inboxArchivedKeys?: string[];
+  /** 每块看板被折叠的列名；key = 看板文件路径 */
+  boardCollapsed?: Record<string, string[]>;
+  /** 看板打开方式：
+   *   "current" → 用看板替换当前 Memoria / 看板标签页（默认）
+   *   "reuse"   → 保留主页，第一次新增一个看板页，之后复用
+   *   "new"     → 每块看板新开一个标签页 */
+  boardOpenMode: "current" | "reuse" | "new";
 }
 
 /** v2.1.0: 宠物存档数据（保存在 data.json 里） */
@@ -123,6 +176,7 @@ export const DEFAULT_SETTINGS: MemoriaSettings = {
   dailyGoal: 5,
   trashMaxItems: 300,
   density: "cozy",
+  boardDensity: "cozy",
   contentWidth: "balanced",
   enableVimKeys: false,
   enableMoodColoring: false,
@@ -135,6 +189,8 @@ export const DEFAULT_SETTINGS: MemoriaSettings = {
   sidebarCollapsed: false,
   buddy: null,
   mobileInputStyle: "fab",
+  inboxArchivedKeys: [],
+  boardOpenMode: "current",
 };
 
 export const VIEW_TYPE_MEMORIA = "memoria-view";

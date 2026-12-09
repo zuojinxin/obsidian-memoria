@@ -54,7 +54,15 @@ export default class MemoriaPlugin extends Plugin {
     );
     this.registerView(
       VIEW_TYPE_MEMORIA_BOARD,
-      (leaf: WorkspaceLeaf) => new MemoriaBoardView(leaf, this.boards, this.store, "")
+      (leaf: WorkspaceLeaf) =>
+        new MemoriaBoardView(
+          leaf,
+          this.boards,
+          this.store,
+          "",
+          this.settings,
+          () => this.saveSettings()
+        )
     );
     this.registerView(
       VIEW_TYPE_MEMORIA_STATS,
@@ -246,7 +254,6 @@ export default class MemoriaPlugin extends Plugin {
       // Memoria+：看板里的任务卡也要提醒
       ...this.boards.allTasks(),
     ];
-    if (!tasks.length) return;
     const now = new Date();
     const minute = 60 * 1000;
     for (const task of tasks) {
@@ -265,6 +272,24 @@ export default class MemoriaPlugin extends Plugin {
       this.sendReminderNotification(
         "🔔 Memoria 提醒",
         `${stripTaskMarkers(task.rawText)} · ${task.due} ${time}`
+      );
+    }
+
+    // 自定义看板：一张卡只有一个卡片级时间，卡内任务再多也只提醒一次。
+    for (const item of this.boards.cardDueItems()) {
+      if (item.done || !item.due || !item.dueTime) continue;
+      const reminder = item.reminder ?? "准时";
+      const [y, m, d] = item.due.split("-").map(Number);
+      const [hh, mm] = item.dueTime.split(":").map(Number);
+      const dueAt = new Date(y, m - 1, d, hh, mm, 0, 0).getTime();
+      const remindAt = dueAt - reminderOffsetMinutes(reminder) * minute;
+      const diff = now.getTime() - remindAt;
+      if (diff < 0 || diff > 10 * minute) continue;
+      if (this.firedReminders.has(item.key)) continue;
+      this.firedReminders.add(item.key);
+      this.sendReminderNotification(
+        "🔔 Memoria 提醒",
+        `${item.summary} · ${item.due} ${item.dueTime}`
       );
     }
   }
@@ -335,6 +360,42 @@ export default class MemoriaPlugin extends Plugin {
       await this.app.workspace.revealLeaf(existing);
       return;
     }
+    // 当前标签页模式：从 Memoria 主页 / 已有看板页打开时，直接把当前页替换成看板。
+    // 普通笔记页不替换，避免误覆盖正在编辑的内容。
+    if (this.settings.boardOpenMode === "current") {
+      const active = this.app.workspace.activeLeaf;
+      const type = active?.view.getViewType();
+      if (
+        active &&
+        (type === VIEW_TYPE_MEMORIA || type === VIEW_TYPE_MEMORIA_BOARD)
+      ) {
+        await active.setViewState({
+          type: VIEW_TYPE_MEMORIA_BOARD,
+          active: true,
+          state: { boardPath },
+        });
+        await this.app.workspace.revealLeaf(active);
+        return;
+      }
+    }
+    // 复用模式：优先当前看板页，其次任意一个已存在的看板页；没有才新建。
+    // 这样从主页 / 侧栏切换不同看板时，只保留一个看板标签页，不会越开越多。
+    if (this.settings.boardOpenMode !== "new") {
+      const active = this.app.workspace.activeLeaf;
+      const reusable =
+        active && active.view.getViewType() === VIEW_TYPE_MEMORIA_BOARD
+          ? active
+          : leaves[0];
+      if (reusable) {
+        await reusable.setViewState({
+          type: VIEW_TYPE_MEMORIA_BOARD,
+          active: true,
+          state: { boardPath },
+        });
+        await this.app.workspace.revealLeaf(reusable);
+        return;
+      }
+    }
     // 空看板页（例如重启后没恢复出路径）直接复用
     const blank = leaves.find((leaf) => !(leaf.view as MemoriaBoardView).boardPath);
     if (blank) {
@@ -362,36 +423,42 @@ export default class MemoriaPlugin extends Plugin {
     }
   }
 
-  async activateStatsView(): Promise<void> {
-    const existing = this.app.workspace.getLeavesOfType(
-      VIEW_TYPE_MEMORIA_STATS
-    );
+  /**
+   * A 类交互：数据报告 / 年度全景不再新开标签页。
+   * 已有同类页则聚焦；否则优先原地替换当前 Memoria 系列页。
+   */
+  private async openMemoriaAuxView(type: string): Promise<void> {
+    const workspace = this.app.workspace;
+    const existing = workspace.getLeavesOfType(type);
     if (existing.length) {
-      await this.app.workspace.revealLeaf(existing[0]);
+      workspace.setActiveLeaf(existing[0], { focus: true });
+      await workspace.revealLeaf(existing[0]);
+      return;
+    }
+    const active = workspace.activeLeaf;
+    const activeType = active?.view.getViewType();
+    const replaceable =
+      active &&
+      (activeType === VIEW_TYPE_MEMORIA ||
+        activeType === VIEW_TYPE_MEMORIA_BOARD ||
+        activeType === VIEW_TYPE_MEMORIA_STATS ||
+        activeType === VIEW_TYPE_MEMORIA_YEAR);
+    if (active && replaceable) {
+      await active.setViewState({ type, active: true });
+      await workspace.revealLeaf(active);
       return;
     }
     const leaf = createMainLeaf(this.app);
-    await leaf.setViewState({
-      type: VIEW_TYPE_MEMORIA_STATS,
-      active: true,
-    });
-    await this.app.workspace.revealLeaf(leaf);
+    await leaf.setViewState({ type, active: true });
+    await workspace.revealLeaf(leaf);
+  }
+
+  async activateStatsView(): Promise<void> {
+    await this.openMemoriaAuxView(VIEW_TYPE_MEMORIA_STATS);
   }
 
   async activateYearView(): Promise<void> {
-    const existing = this.app.workspace.getLeavesOfType(
-      VIEW_TYPE_MEMORIA_YEAR
-    );
-    if (existing.length) {
-      await this.app.workspace.revealLeaf(existing[0]);
-      return;
-    }
-    const leaf = createMainLeaf(this.app);
-    await leaf.setViewState({
-      type: VIEW_TYPE_MEMORIA_YEAR,
-      active: true,
-    });
-    await this.app.workspace.revealLeaf(leaf);
+    await this.openMemoriaAuxView(VIEW_TYPE_MEMORIA_YEAR);
   }
 
   /**

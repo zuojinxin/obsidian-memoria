@@ -12,15 +12,27 @@ import {
   Platform,
   debounce,
 } from "obsidian";
-import { Memo, MemoriaSettings, RESERVED_TAGS, VIEW_TYPE_MEMORIA, VIEW_TYPE_MEMORIA_STATS, VIEW_TYPE_MEMORIA_YEAR } from "./types";
+import { Memo, MemoDue, MemoriaSettings, PIN_TAG, RESERVED_TAGS, STAR_TAG, VIEW_TYPE_MEMORIA } from "./types";
 import { MemoStore } from "./store";
 import { extractTags, stripMemoTags } from "./parser";
-import { createMainLeaf } from "./workspace";
 import { TagSuggest } from "./tag-suggest";
-import { extractImages, renderImageGrid, openLightbox } from "./image-grid";
+import { extractImages, renderImageGrid, openLightbox, renderEditorImageStrip, bindInlineImageZoom } from "./image-grid";
 import { renderCalendar } from "./calendar";
 import { parseSearchQuery, matchesQuery, SearchQuery, EMPTY_QUERY } from "./search";
 import { pickSmartReview } from "./smart-review";
+import {
+  MEMO_SOURCE,
+  HistoryAttribute,
+  HistoryDateField,
+  HistoryDateRange,
+  HistoryQuery,
+  HistoryStatus,
+  HistoryTab,
+  UNTAGGED_FILTER,
+  collectHistoryTags,
+  filterHistoryRecords,
+  filterHistoryTasks,
+} from "./history-search";
 import { detectMood, moodClass } from "./mood";
 import { t } from "./i18n";
 import { shouldConvertHtmlToMd, htmlToMarkdown, looksLikeMarkdown } from "./html-to-md";
@@ -33,20 +45,27 @@ import {
   ParsedTask,
   PRIORITY_LABEL,
   TaskBucket,
+  TaskPriority,
   bucketOf,
   collectOpenTasks,
   compareTasks,
-  formatDueToken,
+  dueDayOffset,
+  formatDueDay,
   parseTasks,
+  stripDueMarkers,
 } from "./tasks";
-import { openDuePicker } from "./duepicker";
-import { openBoardPicker, VIEW_TYPE_MEMORIA_BOARD } from "./boardview";
-import type { BoardStore } from "./boards";
+import { openDuePicker, DueValue } from "./duepicker";
+import { openBoardCardEditor, openBoardPicker, VIEW_TYPE_MEMORIA_BOARD } from "./boardview";
+import { cardIsComplete, parseBoardPriority } from "./boards";
+import type { Board, BoardCard, BoardColumn, BoardStore } from "./boards";
+import { showCardMenu } from "./card-menu";
+import { collectInboxDone } from "./inbox";
 import {
   replaceTextareaRange,
   setTextareaValue,
   WrapHandler,
 } from "./textarea-utils";
+import { LiveMarkdownInput } from "./live-editor";
 
 interface Filter {
   tag: string | null;
@@ -61,6 +80,7 @@ interface Filter {
     | "week"
     | "random"
     | "on-this-day"
+    | "search"
     | "no-tag"
     | "with-image"
     | "with-link"
@@ -94,9 +114,27 @@ export class MemoriaView extends ItemView {
     type: "all",
     keyword: "",
   };
+  private searchState = {
+    tab: "all" as HistoryTab,
+    sources: [] as string[],
+    tags: [] as string[],
+    untagged: false,
+    attributes: [] as HistoryAttribute[],
+    dateRanges: [] as HistoryDateRange[],
+    dateField: "created" as HistoryDateField,
+    statuses: [] as HistoryStatus[],
+  };
+  private searchPopoverDismiss: ((evt: PointerEvent) => void) | null = null;
+  private searchPopoverEscape: ((evt: KeyboardEvent) => void) | null = null;
+  private searchPopoverDismissedAt = 0;
   private unsubscribe: (() => void) | null = null;
   private boardsUnsub: (() => void) | null = null;
-  private inputEl!: HTMLTextAreaElement;
+  private inputEl!: LiveMarkdownInput;
+  private inputImagePreviewEl: HTMLElement | null = null;
+  private inputDueRowEl: HTMLElement | null = null;
+  private inputDueBtnEl: HTMLButtonElement | null = null;
+  /** 当前输入卡片唯一的到期时间（整张卡片共用，不再插入正文 token） */
+  private pendingDue: DueValue | null = null;
   /** Keep the native image picker alive while iOS hands control to Photos/Camera. */
   private imagePickerEl: HTMLInputElement | null = null;
   private listEl!: HTMLElement;
@@ -105,6 +143,8 @@ export class MemoriaView extends ItemView {
   private layoutObserver: ResizeObserver | null = null;
   private narrowSidebarLayout = false;
   private searchEl!: HTMLInputElement;
+  private searchAdvancedBtn!: HTMLButtonElement;
+  private searchAdvancedPrevPreset: Filter["preset"] = "all";
   private childComponent = new Component();
   /** v1.1.14: 改为按 settings.pageSize 初始化，不再硬编码 50 */
   private pageLimit: number;
@@ -141,11 +181,8 @@ export class MemoriaView extends ItemView {
   /** 当前是否处于编辑某条 memo 的模式 */
   private editingMemo: Memo | null = null;
   private editBannerEl: HTMLElement | null = null;
-  /** v1.6.0: datetime-local input（编辑模式=改这条笔记的时间；新建模式=记录时间，默认现在）
-   *  Memoria+: 新建模式也显示，支持补记，用户手动改过后不再自动跟随"现在" */
+  /** v1.6.0: datetime-local input（编辑模式=改这条笔记的时间；新建模式隐藏） */
   private editDateTimeEl: HTMLInputElement | null = null;
-  /** Memoria+: 新建模式下用户是否手动改过记录时间（改过就不再自动刷新为"现在"） */
-  private createTimeDirty = false;
   /** v2.2.0: 移动端 FAB 浮动按钮 —— 仅在 settings.mobileInputStyle === "fab"
    *  且当前是触屏设备时才显示；点击后给 root 加 `.is-fab-expanded` 让输入卡片
    *  滑出。可视性完全由 CSS 控制（@media + class 组合），这里只持引用方便
@@ -180,7 +217,10 @@ export class MemoriaView extends ItemView {
     private plugin: {
       saveSettings(): Promise<void>;
       boards: BoardStore;
+      settings: MemoriaSettings;
       activateBoardView(path: string): Promise<void>;
+      activateStatsView(): Promise<void>;
+      activateYearView(): Promise<void>;
     }
   ) {
     super(leaf);
@@ -252,6 +292,7 @@ export class MemoriaView extends ItemView {
     this.autoResizeInput();
     // v2.0.17: 有草稿的话让输入卡片保持展开态
     this.syncInputCardContentState();
+    this.refreshInputImagePreview();
     this.renderAll();
   }
 
@@ -305,6 +346,30 @@ export class MemoriaView extends ItemView {
         type: "text",
       },
     });
+    this.searchAdvancedBtn = searchWrap.createEl("button", {
+      cls: "memoria-search-advanced",
+      attr: {
+        type: "button",
+        "aria-label": t("searchHistory.advanced"),
+        "aria-pressed": "false",
+      },
+    });
+    setIcon(this.searchAdvancedBtn, "sliders-horizontal");
+    this.searchAdvancedBtn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      if (this.filter.preset === "search") {
+        this.filter.preset =
+          this.searchAdvancedPrevPreset === "search"
+            ? "all"
+            : this.searchAdvancedPrevPreset;
+      } else {
+        this.searchAdvancedPrevPreset = this.filter.preset;
+        this.filter.preset = "search";
+      }
+      this.pageLimit = this.getInitialPageLimit();
+      this.renderAll();
+    });
+    this.updateAdvancedSearchUi();
     // v2.0.7: 搜索输入 debounce 180ms
     //   大 vault (10k+ memos) 下每按一个键都 matchesQuery + renderList 会卡
     //   debounce 到用户停顿 180ms 再触发，既不影响手感也避免中间态刷 N 次
@@ -331,14 +396,7 @@ export class MemoriaView extends ItemView {
     setIcon(boardBtn, "square-kanban");
     boardBtn.addEventListener("click", () => {
       openBoardPicker(this.app, this.plugin.boards, (path) => {
-        const leaf = createMainLeaf(this.app);
-        void leaf
-          .setViewState({
-            type: VIEW_TYPE_MEMORIA_BOARD,
-            active: true,
-            state: { boardPath: path },
-          })
-          .then(() => this.app.workspace.revealLeaf(leaf));
+        void this.plugin.activateBoardView(path);
       });
     });
 
@@ -406,21 +464,7 @@ export class MemoriaView extends ItemView {
     });
     setIcon(yearBtn, "calendar-days");
     yearBtn.addEventListener("click", () => {
-      void (async () => {
-      const existing = this.app.workspace.getLeavesOfType(
-        VIEW_TYPE_MEMORIA_YEAR
-      );
-      if (existing.length) {
-        await this.app.workspace.revealLeaf(existing[0]);
-        return;
-      }
-      const leaf = createMainLeaf(this.app);
-      await leaf.setViewState({
-        type: VIEW_TYPE_MEMORIA_YEAR,
-        active: true,
-      });
-      await this.app.workspace.revealLeaf(leaf);
-      })().catch((err) => {
+      void this.plugin.activateYearView().catch((err) => {
         console.error("[Memoria] Failed to open year panorama:", err);
       });
     });
@@ -431,22 +475,7 @@ export class MemoriaView extends ItemView {
     });
     setIcon(statsBtn, "bar-chart-3");
     statsBtn.addEventListener("click", () => {
-      void (async () => {
-      // 在新标签页打开数据报告视图
-      const existing = this.app.workspace.getLeavesOfType(
-        VIEW_TYPE_MEMORIA_STATS
-      );
-      if (existing.length) {
-        await this.app.workspace.revealLeaf(existing[0]);
-        return;
-      }
-      const leaf = createMainLeaf(this.app);
-      await leaf.setViewState({
-        type: VIEW_TYPE_MEMORIA_STATS,
-        active: true,
-      });
-      await this.app.workspace.revealLeaf(leaf);
-      })().catch((err) => {
+      void this.plugin.activateStatsView().catch((err) => {
         console.error("[Memoria] Failed to open stats view:", err);
       });
     });
@@ -484,6 +513,8 @@ export class MemoriaView extends ItemView {
     // 列表
     this.listEl = main.createDiv({ cls: "memoria-list" });
     this.listEl.addEventListener("scroll", () => {
+      // 检索页自己管理分页和「加载更多」，不要走旧的增量追加逻辑。
+      if (this.filter.preset === "search") return;
       if (
         this.listEl.scrollTop + this.listEl.clientHeight >=
         this.listEl.scrollHeight - 200
@@ -496,6 +527,13 @@ export class MemoriaView extends ItemView {
           this.appendMoreMemos(visible, prevLimit, this.pageLimit);
         }
       }
+    });
+    this.registerDomEvent(document, "mousedown", (evt) => {
+      const target = evt.target as HTMLElement | null;
+      if (target?.closest(".memoria-search-time-wrap")) return;
+      this.listEl
+        ?.querySelectorAll(".memoria-search-time-popover")
+        .forEach((el) => el.remove());
     });
 
     // v2.0.0: Vim 快捷键（settings.enableVimKeys 开关）
@@ -519,6 +557,25 @@ export class MemoriaView extends ItemView {
     //   可见性由 CSS 控制：仅 (hover: none) and (pointer: coarse) + .memoria-input-fab-mode
     //   时才显示。桌面端永远 display: none，零运行时成本。
     this.buildFab();
+  }
+
+  /** 搜索框右侧的「高级检索」入口：与关键词共用同一个输入框。 */
+  private updateAdvancedSearchUi(): void {
+    if (!this.searchEl || !this.searchAdvancedBtn) return;
+    const active = this.filter.preset === "search";
+    this.searchEl.placeholder = active
+      ? t("searchHistory.placeholder")
+      : t("search.placeholder");
+    this.searchAdvancedBtn.toggleClass("is-active", active);
+    this.searchAdvancedBtn.setAttribute("aria-pressed", String(active));
+    this.searchAdvancedBtn.setAttribute(
+      "aria-label",
+      active ? t("searchHistory.exitAdvanced") : t("searchHistory.advanced")
+    );
+    this.searchAdvancedBtn.setAttribute(
+      "title",
+      active ? t("searchHistory.exitAdvanced") : t("searchHistory.advanced")
+    );
   }
 
   /** v2.2.0: 创建移动端 FAB 浮动按钮 + 关闭按钮，并初始化 root 模式 class。
@@ -642,19 +699,37 @@ export class MemoriaView extends ItemView {
     this.inputEl?.blur();
   }
 
+  /** 实时编辑器解析图片链接时需要一个来源文件。新建笔记用今天所在的年份文件。 */
+  private getInputSourceFile(): TFile | null {
+    if (this.editingMemo) {
+      const current = this.app.vault.getAbstractFileByPath(this.editingMemo.file);
+      if (current instanceof TFile) return current;
+    }
+    const folder = this.plugin.settings.folder.replace(/\/+$/, "");
+    const yearly = this.app.vault.getAbstractFileByPath(
+      `${folder}/${new Date().getFullYear()}.md`
+    );
+    if (yearly instanceof TFile) return yearly;
+    return (
+      this.app.workspace.getActiveFile() ??
+      this.app.vault.getMarkdownFiles().find((f) => f.path.startsWith(`${folder}/`)) ??
+      null
+    );
+  }
+
   private buildInputCard(parent: HTMLElement): void {
     const inputCard = parent.createDiv({ cls: "memoria-input-card" });
 
-    this.inputEl = inputCard.createEl("textarea", {
-      cls: "memoria-input",
-      attr: {
-        placeholder: t("input.placeholder"),
-        // v2.0.17: rows=1 让 textarea 的"内容约束高度"降到 1 行（~22px），
-        //   这样展开动画（40→96）全程由 min-height 主导 rendered height，
-        //   视觉上从第一毫秒就开始丝滑升高，而不是前半段卡在 rows=2 的 ~44px。
-        rows: "1",
-      },
+    // 真正的 Markdown 实时预览输入框：图片引用不再显示源码，直接在正文中渲染。
+    this.inputEl = new LiveMarkdownInput({
+      app: this.app,
+      parent: inputCard,
+      file: this.getInputSourceFile(),
+      placeholder: t("input.placeholder"),
+      className: "memoria-input",
+      onResize: () => this.autoResizeInput(),
     });
+    this.inputImagePreviewEl = null;
     // v2.0.17: 渐进式披露（点击聚焦时展开）。
     //   设计决策：仅在用户**主动点击**输入框时展开，hover 不触发。
     //   理由：
@@ -666,8 +741,6 @@ export class MemoriaView extends ItemView {
     //   有诡异行为（动画只跑 30% 路程就跳到终点），换成 JS class 触发能完整走完 0.7s。
     this.inputEl.addEventListener("focus", () => {
       inputCard.addClass("is-focused");
-      // Memoria+: 新建态下，聚焦时把记录时间刷新为"现在"（用户手动改过则不动）
-      this.refreshCreateTime();
     });
     this.inputEl.addEventListener("blur", () => {
       inputCard.removeClass("is-focused");
@@ -723,6 +796,7 @@ export class MemoriaView extends ItemView {
       if (!this.editingMemo) this.saveDraft(this.inputEl.value);
       this.autoResizeInput();
       this.syncInputCardContentState();
+      this.refreshInputImagePreview();
       // v2.3.3: 移除上一版的 scrollIntoView（它在 iOS 上每次打字 smooth 滚动
       //   导致界面抖动频闪，还把 ✕ 按钮滚出视口）。FAB 展开态改用 fixed 贴底 +
       //   textarea 内部滚动后，内容变长不再需要滚整个页面，问题从根上消除。
@@ -741,6 +815,7 @@ export class MemoriaView extends ItemView {
       for (const it of items) {
         if (it.kind === "file" && it.type.startsWith("image/")) {
           e.preventDefault();
+          e.stopPropagation();
           const file = it.getAsFile();
           if (file) await this.handleImageFile(file);
           return;
@@ -792,6 +867,10 @@ export class MemoriaView extends ItemView {
       });
     });
 
+    this.inputDueRowEl = inputCard.createDiv({
+      cls: "memoria-input-due-row",
+    });
+
     const inputToolbar = inputCard.createDiv({ cls: "memoria-input-toolbar" });
     const toolLeft = inputToolbar.createDiv({ cls: "memoria-input-tools" });
 
@@ -833,6 +912,17 @@ export class MemoriaView extends ItemView {
     setIcon(taskBtn, "square-check");
     taskBtn.addEventListener("click", () => this.insertListAtCursor("- [ ] "));
 
+    // Memoria+：给主输入框里的任务行设置优先级（与看板快捷添加一致）
+    const priorityBtn = toolLeft.createEl("button", {
+      cls: "memoria-tool-btn",
+      attr: { "aria-label": "设置优先级" },
+    });
+    setIcon(priorityBtn, "flag");
+    priorityBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.showPriorityPicker(priorityBtn, e);
+    });
+
     const addTableBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertTable") },
@@ -848,6 +938,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertDue") },
     });
+    this.inputDueBtnEl = dueBtn;
     setIcon(dueBtn, "calendar-clock");
     dueBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -857,23 +948,15 @@ export class MemoriaView extends ItemView {
     // v1.2.1: 去掉 "Ctrl+Enter · 拖拽/粘贴图片" 提示，让输入区更清爽
 
     const submitWrap = inputToolbar.createDiv({ cls: "memoria-submit-wrap" });
-    // v1.6.0: 编辑模式下可修改时间。
+    // v1.6.0: 编辑模式下可修改时间。新建模式默认隐藏，进入编辑模式时填值并显示。
     //   用原生 datetime-local，iOS 上是滚轮选择器，PC 上是日历 + 时间双控件，
     //   全平台体验一致且零依赖。
-    // Memoria+: 新建模式也显示（默认"现在"），想补记就直接改，不用先发再改。
     const editDateTimeInput = submitWrap.createEl("input", {
-      cls: "memoria-edit-datetime memoria-datetime-create",
+      cls: "memoria-edit-datetime memoria-hidden",
       type: "datetime-local",
-      attr: { step: "60", title: t("input.recordTimeTitle") },
+      attr: { step: "60", title: t("input.editTimeTitle") },
     });
     this.editDateTimeEl = editDateTimeInput;
-    this.setCreateTimeNow(editDateTimeInput);
-    editDateTimeInput.addEventListener("input", () => {
-      if (this.editingMemo === null) this.createTimeDirty = true;
-    });
-    editDateTimeInput.addEventListener("change", () => {
-      if (this.editingMemo === null) this.createTimeDirty = true;
-    });
     const cancelBtn = submitWrap.createEl("button", {
       cls: "memoria-cancel-btn memoria-hidden",
       text: t("input.cancel"),
@@ -893,6 +976,7 @@ export class MemoriaView extends ItemView {
     submitBtn.addEventListener("click", () => {
       void this.submitMemo();
     });
+    this.updateInputDueUi();
   }
 
   /** 在光标处插入文本。
@@ -923,67 +1007,205 @@ export class MemoriaView extends ItemView {
   }
 
   /**
-   * Memoria+：到期时间选择器。
-   * 原生 date + time 双控件（不依赖任何库），支持快捷按钮。
-   * 写入时只改「光标所在行」的到期标记，不碰其它行。
+   * Memoria+：主输入框任务优先级。
+   * 只改光标所在行：任务行直接加/换标记，普通行会先转成任务行。
    */
-  private showDuePicker(anchor: HTMLElement): void {
-    // 读取光标所在行已有的到期信息，回填到面板
-    const caret = this.inputEl.selectionStart ?? this.inputEl.value.length;
-    const value = this.inputEl.value;
-    const lineStart = value.lastIndexOf("\n", Math.max(0, caret - 1)) + 1;
-    const lineEndIdx = value.indexOf("\n", caret);
-    const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
-    const lineText = value.slice(lineStart, lineEnd);
-    const dm = lineText.match(/(?:📅|📆)\s*(\d{4}-\d{2}-\d{2})/);
-    const tm = lineText.match(/(?:⏰|🕘)\s*(\d{1,2}:\d{2})(?:\s*[-–~]\s*(\d{1,2}:\d{2}))?/);
-    const rm = lineText.match(/(?:🔔|🔕)\s*(准时|提前\d+(?:分钟|小时|天))/);
-    const rp = lineText.match(/(?:🔁|🔂)\s*(每周工作日|每天|每周|每月|每年)/);
-
-    const dueDays = new Set(this.buildDueMap().keys());
-    openDuePicker({
-      anchor,
-      initial: {
-        date: dm ? dm[1] : null,
-        time: tm ? tm[1].padStart(5, "0") : null,
-        reminder: rm ? rm[1] : null,
-        repeat: rp ? rp[1] : null,
-      },
-      dueDays,
-      onApply: (v) => {
-        this.applyDueToken(
-          v?.date
-            ? formatDueToken(v.date, v.time, null, v.reminder, v.repeat)
-            : null
-        );
-      },
+  private showPriorityPicker(anchor: HTMLElement, evt: MouseEvent): void {
+    const current = this.currentLinePriority();
+    const menu = new Menu();
+    const options: Array<{ value: Exclude<TaskPriority, "none">; label: string }> = [
+      { value: "high", label: "高优先级" },
+      { value: "medium", label: "中优先级" },
+      { value: "low", label: "低优先级" },
+    ];
+    for (const option of options) {
+      menu.addItem((item) => {
+        item
+          .setTitle(option.label)
+          .setIcon("flag")
+          .setChecked(current === option.value)
+          .onClick(() => this.applyTaskPriority(option.value));
+      });
+    }
+    menu.addSeparator();
+    menu.addItem((item) => {
+      item
+        .setTitle("无优先级")
+        .setIcon("circle-slash")
+        .setChecked(current === "none")
+        .onClick(() => this.applyTaskPriority("none"));
     });
+    menu.showAtMouseEvent(evt);
   }
 
-  /** 把到期标记写到光标所在行（token=null 表示清除该行标记） */
-  private applyDueToken(token: string | null): void {
+  private currentLinePriority(): TaskPriority {
+    const el = this.inputEl;
+    const value = el.value;
+    const caret = el.selectionStart ?? value.length;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, caret - 1)) + 1;
+    const nl = value.indexOf("\n", caret);
+    const line = value.slice(lineStart, nl === -1 ? value.length : nl);
+    for (const [mark, priority] of [
+      ["🔺", "highest"],
+      ["⏫", "high"],
+      ["🔼", "medium"],
+      ["🔽", "low"],
+      ["⏬", "lowest"],
+    ] as Array<[string, TaskPriority]>) {
+      if (line.includes(mark)) return priority;
+    }
+    return "none";
+  }
+
+  private applyTaskPriority(priority: TaskPriority): void {
+    const marks = ["🔺", "⏫", "🔼", "🔽", "⏬"];
+    const markOf: Record<Exclude<TaskPriority, "none">, string> = {
+      highest: "🔺",
+      high: "⏫",
+      medium: "🔼",
+      low: "🔽",
+      lowest: "⏬",
+    };
     const el = this.inputEl;
     const value = el.value;
     const caret = el.selectionStart ?? value.length;
     const lineStart = value.lastIndexOf("\n", Math.max(0, caret - 1)) + 1;
     const nl = value.indexOf("\n", caret);
     const lineEnd = nl === -1 ? value.length : nl;
-    let line = value.slice(lineStart, lineEnd)
-      .replace(/(?:📅|📆)\s*\d{4}-\d{2}-\d{2}/g, "")
-      .replace(/(?:⏰|🕘)\s*\d{1,2}:\d{2}(?:\s*[-–~]\s*\d{1,2}:\d{2})?/g, "")
-      .replace(/(?:🔔|🔕)\s*(?:准时|提前\d+(?:分钟|小时|天))/g, "")
-      .replace(/(?:🔁|🔂)\s*(?:每周工作日|每天|每周|每月|每年)/g, "")
-      .replace(/\s{2,}/g, " ")
-      .replace(/\s+$/g, "");
-    if (token) line = `${line} ${token}`.replace(/^\s+/, "");
-    const next = value.slice(0, lineStart) + line + value.slice(lineEnd);
+    const line = value.slice(lineStart, lineEnd);
+
+    const taskMatch = line.match(/^(\s*[-*+]\s+\[(?: |x|X)\]\s+)(.*)$/);
+    let prefix = "";
+    let body = line;
+    if (taskMatch) {
+      prefix = taskMatch[1];
+      body = taskMatch[2];
+    } else {
+      // 普通行：用户点了优先级，就把它变成任务行；空行则先插入任务占位
+      if (priority === "none") return;
+      const indent = line.match(/^\s*/)?.[0] ?? "";
+      prefix = `${indent}- [ ] `;
+      body = line.slice(indent.length);
+    }
+
+    for (const mark of marks) body = body.split(mark).join(" ");
+    const hadText = body.trim().length > 0;
+    body = body.replace(/[ \t]{2,}/g, " ").trim();
+    if (priority !== "none") {
+      body = body ? `${body} ${markOf[priority]}` : markOf[priority];
+    }
+    const nextLine = `${prefix}${body}`;
+    const next = value.slice(0, lineStart) + nextLine + value.slice(lineEnd);
     setTextareaValue(el, next);
-    const pos = lineStart + line.length;
+    // 空任务：光标停在 "- [ ] " 后面、优先级标记前面，方便直接输入标题
+    const pos =
+      !hadText && priority !== "none"
+        ? lineStart + prefix.length
+        : lineStart + nextLine.length;
     el.setSelectionRange(pos, pos);
     el.focus();
     this.autoResizeInput();
     if (!this.editingMemo) this.saveDraft(el.value);
     this.syncInputCardContentState();
+  }
+
+  /**
+   * Memoria+：卡片级到期时间选择器。
+   * 输入卡片只保留一个到期时间；选择结果写入 pendingDue，不再往正文插入 token。
+   */
+  private showDuePicker(anchor: HTMLElement): void {
+    const dueDays = new Set(this.buildDueMap().keys());
+    openDuePicker({
+      anchor,
+      initial: this.pendingDue ?? {
+        date: null,
+        time: null,
+        reminder: null,
+        repeat: null,
+      },
+      dueDays,
+      onApply: (v) => {
+        this.setPendingDue(v);
+      },
+    });
+  }
+
+  /** 更新输入卡片里的到期胶囊与工具栏高亮。 */
+  private updateInputDueUi(): void {
+    const row = this.inputDueRowEl;
+    if (!row) return;
+    row.empty();
+    const due = this.pendingDue?.date ? this.pendingDue : null;
+    row.toggleClass("is-visible", Boolean(due));
+    this.inputDueBtnEl?.toggleClass("is-set", Boolean(due));
+    if (!due) {
+      if (this.inputDueBtnEl) {
+        this.inputDueBtnEl.setAttribute("aria-label", t("toolbar.insertDue"));
+        this.inputDueBtnEl.removeAttribute("title");
+      }
+      return;
+    }
+
+    const time = due.time ? ` ${due.time}` : "";
+    const chip = row.createSpan({
+      cls: "memoria-task-chip memoria-task-due memoria-input-due-chip",
+      text: `📅 ${formatDueDay(due.date)}${time}`,
+    });
+    const titleParts = [`${due.date}${time}`];
+    if (due.reminder) titleParts.push(due.reminder);
+    if (due.repeat) titleParts.push(due.repeat);
+    chip.setAttribute("title", titleParts.join(" · "));
+
+    const clear = chip.createEl("button", {
+      cls: "memoria-input-due-clear",
+      attr: {
+        type: "button",
+        "aria-label": t("duePicker.clear"),
+        title: t("duePicker.clear"),
+      },
+    });
+    setIcon(clear, "x");
+    clear.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      this.setPendingDue(null);
+    });
+
+    if (this.inputDueBtnEl) {
+      this.inputDueBtnEl.setAttribute("aria-label", t("toolbar.insertDue"));
+      this.inputDueBtnEl.setAttribute("title", titleParts.join(" · "));
+    }
+  }
+
+  private setPendingDue(due: DueValue | null): void {
+    this.pendingDue = due?.date ? { ...due } : null;
+    this.updateInputDueUi();
+    this.syncInputCardContentState();
+  }
+
+  /** 当前输入卡片的到期信息，用于提交时写入 memo 级标记。 */
+  private currentMemoDue(): MemoDue | null {
+    const due = this.pendingDue;
+    if (!due?.date) return null;
+    return {
+      date: due.date,
+      time: due.time,
+      reminder: due.reminder,
+      repeat: due.repeat,
+    };
+  }
+
+  /** 编辑已有 memo 时，把卡片级到期信息回填到输入卡片。 */
+  private setPendingDueFromMemo(memo: Memo): void {
+    this.setPendingDue(
+      memo.due
+        ? {
+            date: memo.due.date,
+            time: memo.due.time ?? null,
+            reminder: memo.due.reminder ?? null,
+            repeat: memo.due.repeat ?? null,
+          }
+        : null
+    );
   }
 
   /**
@@ -1053,8 +1275,24 @@ export class MemoriaView extends ItemView {
     if (!this.inputEl) return;
     const card = this.inputEl.closest(".memoria-input-card");
     if (!card) return;
-    const hasContent = this.inputEl.value.length > 0;
+    const hasContent =
+      this.inputEl.value.length > 0 || Boolean(this.pendingDue?.date);
     card.toggleClass("has-content", hasContent);
+  }
+
+  /** 输入框里的 ![[图片]] 用缩略图直接预览，不再只显示 Markdown 文本。 */
+  private refreshInputImagePreview(): void {
+    if (!this.inputEl || !this.inputImagePreviewEl) return;
+    const sourcePath = this.editingMemo?.file ?? "";
+    const { images } = extractImages(this.app, this.inputEl.value, sourcePath);
+    if (!images.length) {
+      this.inputImagePreviewEl.empty();
+      this.inputImagePreviewEl.addClass("is-empty");
+      return;
+    }
+    renderEditorImageStrip(this.inputImagePreviewEl, images, (idx) =>
+      openLightbox(images, idx)
+    );
   }
 
 
@@ -1535,6 +1773,7 @@ export class MemoriaView extends ItemView {
       } else {
         this.insertAtCursor(ref + "\n");
       }
+      this.refreshInputImagePreview();
       new Notice(`图片已保存: ${fileName}`);
     } catch (e) {
       console.error(e);
@@ -1575,6 +1814,7 @@ export class MemoriaView extends ItemView {
   private async submitMemo(): Promise<void> {
     const text = this.inputEl.value.trim();
     if (!text) return;
+    const due = this.currentMemoDue();
     const wasEditing = this.editingMemo !== null;
     try {
       if (this.editingMemo) {
@@ -1591,11 +1831,11 @@ export class MemoriaView extends ItemView {
             new Notice(t("notice.invalidTime"));
             return;
           }
-          await this.store.editMemoDateTime(this.editingMemo, newDate, text);
+          await this.store.editMemoDateTime(this.editingMemo, newDate, text, due);
           new Notice(t("notice.updatedWithTime"));
         } else {
           // 时间没动，走原有路径只改内容
-          await this.store.editMemo(this.editingMemo, text);
+          await this.store.editMemo(this.editingMemo, text, due);
           new Notice(t("notice.updated"));
         }
         this.exitEditMode();
@@ -1608,29 +1848,9 @@ export class MemoriaView extends ItemView {
         //     2. 用户已经在文本里手打了相同标签 → 不重复加
         //     3. 标签作为新行追加在末尾，不破坏用户原排版
         const finalText = this.appendActiveTagIfMissing(text);
-        // Memoria+: 新建时可自定义记录时间（补记），默认"现在"
-        const dtStr = this.editDateTimeEl?.value ?? "";
-        let when: Date | null = null;
-        if (dtStr) {
-          const parsed = new Date(dtStr);
-          if (!isNaN(parsed.getTime())) when = parsed;
-        }
-        if (when) {
-          await this.store.addMemo(finalText, when);
-          const todayKey = this.toDateTimeLocal(new Date()).slice(0, 10);
-          const whenKey = this.toDateTimeLocal(when).slice(0, 10);
-          new Notice(
-            whenKey === todayKey
-              ? t("notice.saved")
-              : t("notice.savedToDate", { date: whenKey })
-          );
-        } else {
-          await this.store.addMemo(finalText);
-          new Notice(t("notice.saved"));
-        }
-        // 发送后记录时间回到"现在"，下一次不用手动清
-        this.createTimeDirty = false;
-        this.setCreateTimeNow();
+        await this.store.addMemo(finalText, new Date(), due);
+        new Notice(t("notice.saved"));
+        this.setPendingDue(null);
       }
       // v1.1.14: 接入 settings.clearAfterSave（之前无条件清空，设置项形同虚设）
       //   编辑模式下 exitEditMode() 已经把 inputEl 恢复为草稿，此处不再强清；
@@ -1657,6 +1877,7 @@ export class MemoriaView extends ItemView {
       this.autoResizeInput();
       // v2.0.17: 清空后让输入卡片回到收起态
       this.syncInputCardContentState();
+      this.refreshInputImagePreview();
       // v2.2.0: 移动端 FAB 模式下，发送成功后自动收回到 FAB 入口
       //   - 仅 fab 模式 + 新建（不是编辑）+ 已开启清空 时收起
       //   - 不打扰编辑模式（编辑路径自有逻辑）
@@ -1804,20 +2025,15 @@ export class MemoriaView extends ItemView {
       }
       const desc = this.describeCurrentFilter();
       const folder = `${this.settings.folder}/exports`;
-      const path = await exportMemos(this.app, {
+      await exportMemos(this.app, {
         format,
         memos,
         filterDesc: desc,
         exportFolder: folder,
       });
-      // v2.0.5: 导出后行为按格式区分
-      //   - md：Obsidian 原生能读，直接在新 tab 打开方便预览
-      //   - html / json：Obsidian 不渲染 HTML / JSON，openFile 会创建空白 tab 让用户困惑
-      //                  → 只发 Notice 告知路径，用户可在 vault 外用浏览器 / 编辑器打开
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (file instanceof TFile && format === "md") {
-        await createMainLeaf(this.app).openFile(file);
-      }
+      // v2.0.5: 导出后只发 Notice 告知路径，不再自动打开新标签页。
+      //   原因：md 预览会在当前工作区多开一个标签，和 A 类交互冲突；
+      //   html / json 本来也无法在 Obsidian 内渲染。
     } catch (e) {
       console.error(e);
       new Notice(t("notice.exportFailed", { msg: (e as Error).message }));
@@ -1952,7 +2168,9 @@ export class MemoriaView extends ItemView {
     // 进入编辑前，把当前未发送草稿存起来（如果有）
     if (this.inputEl.value.trim()) this.saveDraft(this.inputEl.value);
     this.editingMemo = memo;
+    this.inputEl.setFile(this.getInputSourceFile());
     this.inputEl.value = memo.content;
+    this.setPendingDueFromMemo(memo);
     // v1.6.0: 把 memo 时间填进 datetime input（格式 yyyy-MM-ddTHH:mm，本地时区）
     if (this.editDateTimeEl) {
       this.editDateTimeEl.value = `${memo.date}T${memo.time}`;
@@ -1968,6 +2186,7 @@ export class MemoriaView extends ItemView {
     this.updateEditBanner();
     // v1.1.8: 按 memo 内容重算高度
     this.autoResizeInput();
+    this.refreshInputImagePreview();
   }
 
   /** 退出编辑模式，恢复新建笔记状态
@@ -1977,17 +2196,16 @@ export class MemoriaView extends ItemView {
    */
   private exitEditMode(): void {
     this.editingMemo = null;
+    this.inputEl.setFile(this.getInputSourceFile());
     this.inputEl.value = this.loadDraft();
-    if (this.editDateTimeEl) {
-      this.createTimeDirty = false;
-      this.setCreateTimeNow();
-      this.editDateTimeEl.setAttr("title", t("input.recordTimeTitle"));
-    }
+    this.setPendingDue(null);
+    if (this.editDateTimeEl) this.editDateTimeEl.value = "";
     this.updateEditBanner();
     // v1.1.8: 草稿长度不一，重算高度
     this.autoResizeInput();
     // v2.0.17: 恢复的草稿可能为空 → 收起态；非空 → 展开态
     this.syncInputCardContentState();
+    this.refreshInputImagePreview();
     // v2.2.0: 移动端 FAB 模式下，退出编辑且无草稿时收回 FAB 入口
     if (
       this.settings.mobileInputStyle === "fab" &&
@@ -1997,31 +2215,8 @@ export class MemoriaView extends ItemView {
     }
   }
 
-  /** Memoria+: Date → datetime-local 需要的 "yyyy-MM-ddTHH:mm"（本地时区） */
-  private toDateTimeLocal(d: Date): string {
-    const p = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(
-      d.getDate()
-    )}T${p(d.getHours())}:${p(d.getMinutes())}`;
-  }
-
-  /** Memoria+: 把输入框填成"现在" */
-  private setCreateTimeNow(el?: HTMLInputElement | null): void {
-    const input = el ?? this.editDateTimeEl;
-    if (!input) return;
-    input.value = this.toDateTimeLocal(new Date());
-  }
-
-  /** Memoria+: 新建态下把记录时间跟随"现在"（用户手动改过就保持不动） */
-  private refreshCreateTime(): void {
-    if (this.editingMemo !== null) return;
-    if (this.createTimeDirty) return;
-    this.setCreateTimeNow();
-  }
-
   /** 刷新编辑模式的 UI 状态（取消按钮显隐 + 输入卡片的编辑态高亮）
    *  v1.6.0: 同步控制 datetime-local 输入框的显隐
-   *  Memoria+: 新建态也显示（记录时间，默认现在）
    */
   private updateEditBanner(): void {
     if (!this.editBannerEl) return;
@@ -2040,10 +2235,7 @@ export class MemoriaView extends ItemView {
       );
     } else {
       this.editBannerEl.addClass("memoria-hidden");
-      // Memoria+: 新建态也保留时间控件（记录时间，默认现在）
-      this.editDateTimeEl?.removeClass("memoria-hidden");
-      this.editDateTimeEl?.setAttr("title", t("input.recordTimeTitle"));
-      this.refreshCreateTime();
+      this.editDateTimeEl?.addClass("memoria-hidden");
       inputCard?.removeClass("is-editing");
       // v2.0.13: 如果当前按某个标签筛选，placeholder 提示用户保存时会自动加该标签
       if (this.filter.tag) {
@@ -2088,6 +2280,110 @@ export class MemoriaView extends ItemView {
     this.renderList();
   }
 
+  private formatClock(d: Date): string {
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  /**
+   * 全部笔记 = Memoria memo + 自定义看板卡片。
+   * 看板任务卡沿用 due 日期分组，看板笔记卡沿用看板文件创建日期；
+   * 这样看板数据可以进入全部笔记、年份、搜索和无标签等统一筛选。
+   */
+  private getBoardCardMemos(): Memo[] {
+    const out: Memo[] = [];
+    for (const board of this.plugin.boards.getCached()) {
+      if (board.system) continue;
+      const file = this.app.vault.getAbstractFileByPath(board.path);
+      const fileMtime = file instanceof TFile ? new Date(file.stat.mtime) : new Date();
+      const cardEntries = [
+        ...board.columns.flatMap((column) =>
+          column.cards.map((card) => ({
+            columnName: column.name,
+            card,
+            archived: false,
+          }))
+        ),
+        ...(board.archive ?? []).map((card) => ({
+          columnName: "归档",
+          card,
+          archived: true,
+        })),
+      ];
+      for (const { columnName, card, archived } of cardEntries) {
+          const rawCreated = card.created ? new Date(card.created) : null;
+          const cardCreated =
+            rawCreated && !Number.isNaN(rawCreated.getTime())
+              ? rawCreated
+              : fileMtime;
+          const cardDate = fmtDateLocal(cardCreated);
+          const cardTime = this.formatClock(cardCreated);
+          const bodyText = card.body.length
+            ? "\n" + card.body.map((line) => `  ${line}`).join("\n")
+            : "";
+          // 无标题卡片的 raw 可能只有优先级标记；主页不要把这个标记当成正文标题。
+          const visibleRaw =
+            card.type === "note" ? parseBoardPriority(card.raw).raw : card.raw;
+          const content =
+            card.type === "task"
+              ? `- [${card.checked ? "x" : " "}] ${visibleRaw}${bodyText}`
+              : `${visibleRaw ? `- ${visibleRaw}` : ""}${bodyText}`.trim();
+          const tags = extractTags(content);
+          const memo: Memo = {
+            file: board.path,
+            date: cardDate,
+            time: cardTime,
+            datetime: cardCreated,
+            content,
+            tags,
+            hasImage: /!\[[^\]]*\]\([^)]+\)/.test(content),
+            hasLink: /https?:\/\/|\[\[[^\]]+\]\]/.test(content),
+            isPinned: tags.includes("置顶"),
+            isStarred: tags.includes("收藏"),
+            hasOpenTask: card.type === "task" && !card.checked,
+            hasClosedTask: card.type === "task" && card.checked,
+            range: [0, 0],
+            boardCard: {
+              boardPath: board.path,
+              boardName: board.name,
+              column: columnName,
+              type: card.type,
+              raw: card.raw,
+              checked: card.checked,
+              body: [...card.body],
+              created: card.created ?? cardCreated.toISOString(),
+              due: card.due ?? null,
+              dueTime: card.dueTime ?? null,
+              reminder: card.reminder ?? null,
+              repeat: card.repeat ?? null,
+              archived,
+            },
+          };
+          // 卡片级时间优先决定它在「今天 / 本周 / 指定日期」中的归属；
+          // 没有卡片时间的旧任务卡继续按正文到期日兼容。
+          if (card.due) {
+            memo.date = card.due;
+            memo.time = card.dueTime || "00:00";
+            memo.datetime = new Date(`${memo.date}T${memo.time}:00`);
+          } else if (card.type === "task") {
+            const parsed = parseTasks(memo)[0];
+            if (parsed?.due) {
+              memo.date = parsed.due;
+              memo.time = parsed.dueTime || "00:00";
+              memo.datetime = new Date(`${memo.date}T${memo.time}:00`);
+            }
+          }
+          out.push(memo);
+        }
+    }
+    return out;
+  }
+
+  private getAllMemos(): Memo[] {
+    return [...this.store.getAll(), ...this.getBoardCardMemos()].sort(
+      (a, b) => b.datetime.getTime() - a.datetime.getTime()
+    );
+  }
+
   private renderSidebar(): void {
     // v2.0.20: 如果用户本会话没手动切过 overviewMode，就跟随 settings 的默认值
     //   （这样用户在设置页改"侧栏默认视图"时即时生效；一旦手动点过切换按钮，
@@ -2096,56 +2392,65 @@ export class MemoriaView extends ItemView {
       this.overviewMode = this.settings.defaultOverviewMode || "heatmap";
     }
     this.sidebarEl.empty();
-    const memos = this.store.getAll();
+    // 全部笔记统一包含 Memoria memo 与看板卡片；看板任务也沿用同一套日期分组。
+    const memos = this.getAllMemos();
 
     // 统计
     const tagSet = new Set<string>();
     const daySet = new Set<string>();
-    let imageCount = 0;
-    let linkCount = 0;
-    let noTagCount = 0;
     let pinnedCount = 0;
     let starredCount = 0;
     // v1.1.7: 过去的今天（往年同月同日，不含今年）
     const todayStrForSidebar = fmtDateLocal(new Date());
-    const todayMMDD = todayStrForSidebar.slice(5);
-    let onThisDayCount = 0;
     // v1.4.13: 「今天」「本周」也在侧栏显示条数（之前没统计，显示成空白）。
-    //   本周按 ISO 周定义：周一起至今（含今日）。把 monday 的时间戳预算好，
-    //   避免在循环里每条 memo 都 new Date。
-    let todayCount = 0;
-    let weekCount = 0;
-    // v1.5.0: 待办视图 —— 含至少一条未完成 task 的 memo 数
-    let todoCount = 0;
-    const weekMondayTs = (() => {
-      const now = new Date();
-      const monday = new Date(now);
-      const dow = (now.getDay() + 6) % 7; // 周一 = 0
-      monday.setDate(now.getDate() - dow);
-      monday.setHours(0, 0, 0, 0);
-      return monday.getTime();
-    })();
+    //   本周按 ISO 周定义：周一到周日。
+    const weekRange = this.getWeekRange();
     for (const m of memos) {
       for (const t of m.tags) if (!RESERVED_TAGS.has(t)) tagSet.add(t);
       daySet.add(m.date);
-      if (m.hasImage) imageCount++;
-      if (m.hasLink) linkCount++;
       if (m.isPinned) pinnedCount++;
       if (m.isStarred) starredCount++;
-      if (m.hasOpenTask) todoCount++;
-      if (m.date === todayStrForSidebar) todayCount++;
-      if (m.datetime.getTime() >= weekMondayTs) weekCount++;
-      if (m.date.slice(5) === todayMMDD && m.date !== todayStrForSidebar)
-        onThisDayCount++;
-      // 判定"无标签"时忽略保留标签
-      const effectiveTags = m.tags.filter((t) => !RESERVED_TAGS.has(t));
-      if (effectiveTags.length === 0) noTagCount++;
     }
 
     const stats = this.sidebarEl.createDiv({ cls: "memoria-stats" });
     this.renderStatItem(stats, memos.length.toString(), t("stats.memos"));
     this.renderStatItem(stats, tagSet.size.toString(), t("stats.tags"));
     this.renderStatItem(stats, daySet.size.toString(), t("stats.days"));
+
+    // 「待办」侧栏是视图入口，主数字按卡片计；任务数放在 tooltip/主区标题里。
+    // 看板任务由 boards.allTasks() 提供，避免和全部笔记里的看板 memo 重复。
+    const openBuckets = collectOpenTasks(this.store.getAll(), this.plugin.boards.allTasks());
+    const openTasks = [...openBuckets.values()].flat();
+    const todoTaskCount = openTasks.length;
+    const todoCardCount = new Set(openTasks.map((task) => task.memo)).size;
+
+    // 「今天」页面 = 今天的笔记 + 今天到期/已逾期任务；「本周」同理。
+    const dueMap = this.buildDueMap();
+    let todayTaskCount = 0;
+    let weekTaskCount = 0;
+    for (const [date, tasks] of dueMap) {
+      if (date <= todayStrForSidebar) todayTaskCount += tasks.length;
+      if (date >= weekRange.start && date <= weekRange.end) {
+        weekTaskCount += tasks.length;
+      }
+    }
+    // 纯任务笔记会以任务卡展示，不再在“今天写的/本周写的”里重复成一张笔记卡。
+    const todayTaskKeys = this.getTaskKeysForRange(null, todayStrForSidebar);
+    const weekTaskKeys = this.getTaskKeysForRange(
+      weekRange.start,
+      weekRange.end
+    );
+    const todayNoteCount = memos.filter(
+      (m) => m.date === todayStrForSidebar && !this.isTaskOnlyMemo(m, todayTaskKeys)
+    ).length;
+    const weekNoteCount = memos.filter(
+      (m) =>
+        m.date >= weekRange.start &&
+        m.date <= weekRange.end &&
+        !this.isTaskOnlyMemo(m, weekTaskKeys)
+    ).length;
+    const todayItemCount = todayNoteCount + todayTaskCount;
+    const weekItemCount = weekNoteCount + weekTaskCount;
     // v1.4.1: 视图切换按钮移到进度条右侧，此处不再创建
 
     // 热力图 / 月历（可切换）
@@ -2164,38 +2469,105 @@ export class MemoriaView extends ItemView {
       icon: string;
       text: string;
       count?: number;
+      countTitle?: string;
     }> = [
       { key: "all", icon: "layout-grid", text: t("sidebar.all"), count: memos.length },
       { key: "pinned", icon: "pin", text: t("sidebar.pinned"), count: pinnedCount },
       { key: "starred", icon: "star", text: t("sidebar.starred"), count: starredCount },
       // v1.4.13: 加上条数显示，让侧栏所有视图入口右侧数字"对齐"，
       //   视觉节奏统一；也能一眼看到今天 / 本周的活跃度
-      { key: "today", icon: "calendar", text: t("sidebar.today"), count: todayCount },
-      { key: "week", icon: "calendar-days", text: t("sidebar.week"), count: weekCount },
-      // v1.5.0: 待办视图 —— 筛出含未完成 `- [ ]` 的 memo。
-      //   勾完所有 task 后这条自动从视图消失（借助 v1.4.x 的"勾选回写 md"闭环）
-      { key: "todo", icon: "check-square", text: t("sidebar.todo"), count: todoCount },
-      // v1.1.19: 合并每日回顾 + 随机回顾 → 统一"回顾"入口
-      //   默认先看"往年的今天"，没有时 empty 状态里再引导去"随机 5 条"
+      { key: "today", icon: "calendar", text: t("sidebar.today"), count: todayItemCount },
+      { key: "week", icon: "calendar-days", text: t("sidebar.week"), count: weekItemCount },
+      // 待办入口按卡片计数；任务总数放到 tooltip，避免「7 个数字点进去只有 3 张卡」。
       {
-        key: "on-this-day",
-        icon: "history",
-        text: t("sidebar.review"),
-        count: onThisDayCount,
+        key: "todo",
+        icon: "check-square",
+        text: t("sidebar.todo"),
+        count: todoCardCount,
+        countTitle: `${todoCardCount} 张卡片 · ${todoTaskCount} 个任务`,
       },
     ];
     for (const p of presets) {
-      this.renderNavItem(p.key, p.icon, p.text, p.count);
+      this.renderNavItem(p.key, p.icon, p.text, p.count, p.countTitle);
     }
 
-    // 检索式
-    this.sidebarEl.createDiv({
-      cls: "memoria-sidebar-section",
-      text: t("sidebar.section.search"),
-    });
-    this.renderNavItem("no-tag", "tag", t("sidebar.noTag"), noTagCount);
-    this.renderNavItem("with-image", "image", t("sidebar.withImage"), imageCount);
-    this.renderNavItem("with-link", "link", t("sidebar.withLink"), linkCount);
+    // 检索式已合并到高级搜索的「属性」筛选，侧栏不再保留独立入口。
+
+    // 看板统计：自定义看板卡片是独立数据，单独列出来，避免被误认为没有统计。
+    // Memoria 收件箱是系统看板，固定放在这一组第一位，作为置顶入口。
+    const allBoards = this.plugin.boards.getCached();
+    const inboxBoard = allBoards.find((b) => b.system);
+    const boardList = allBoards.filter((b) => !b.system);
+    // 收件箱计数与看板完全同源：只算待办卡片；完成记录不放进入口数字，
+    // 避免历史越多、入口数字越像“待办”。
+    const inboxState = collectInboxDone(this.store.getAll(), this.app);
+    const inboxTodoCount = inboxState.todo.length;
+    // 收件箱入口是「待办入口」：主数字只算待办。
+    const inboxCardCount = inboxTodoCount;
+    if (boardList.length || inboxBoard) {
+      const totalCards =
+        inboxCardCount +
+        boardList.reduce(
+          (n, b) => n + b.columns.reduce((m, c) => m + c.cards.length, 0),
+          0
+        );
+      this.sidebarEl.createDiv({
+        cls: "memoria-sidebar-section",
+        text:
+          totalCards > 0
+            ? `${t("sidebar.boards.summary", { n: totalCards })} · ${t(
+                "sidebar.boards.inAll"
+              )}`
+            : t("sidebar.section.boards"),
+      });
+      if (inboxBoard) {
+        const el = this.sidebarEl.createDiv({
+          cls: "memoria-nav-item memoria-board-nav-item memoria-inbox-nav-item",
+        });
+        const icon = el.createDiv({ cls: "memoria-nav-icon" });
+        setIcon(icon, "inbox");
+        el.createSpan({ cls: "memoria-nav-text", text: inboxBoard.name });
+        const countEl = el.createSpan({
+          cls: "memoria-nav-count",
+          text: String(inboxCardCount),
+        });
+        countEl.setAttribute("title", `${inboxTodoCount} 张待办`);
+        el.setAttribute(
+          "aria-label",
+          `${inboxBoard.name} · ${inboxTodoCount} 张待办 · 置顶`
+        );
+        el.addEventListener("click", () => {
+          void this.plugin.activateBoardView(inboxBoard.path);
+        });
+      }
+      for (const board of boardList) {
+        const cards = board.columns.reduce((n, c) => n + c.cards.length, 0);
+        const openTasks = board.columns.reduce(
+          (n, c) =>
+            n +
+            c.cards.filter((card) => card.type === "task" && !card.checked)
+              .length,
+          0
+        );
+        const el = this.sidebarEl.createDiv({
+          cls: "memoria-nav-item memoria-board-nav-item",
+        });
+        const icon = el.createDiv({ cls: "memoria-nav-icon" });
+        setIcon(icon, "square-kanban");
+        el.createSpan({ cls: "memoria-nav-text", text: board.name });
+        el.createSpan({ cls: "memoria-nav-count", text: String(cards) });
+        el.setAttribute(
+          "aria-label",
+          `${board.name} · ${t("sidebar.boards.cards", { n: cards })} · ${t(
+            "sidebar.boards.openTasks",
+            { n: openTasks }
+          )}`
+        );
+        el.addEventListener("click", () => {
+          void this.plugin.activateBoardView(board.path);
+        });
+      }
+    }
 
     // 年份（v2.3.0: 可在设置里隐藏，跨度长的用户右侧列表太长会有视觉干扰）
     const yearCount = new Map<string, number>();
@@ -2264,10 +2636,12 @@ export class MemoriaView extends ItemView {
     key: Filter["preset"],
     icon: string,
     text: string,
-    count?: number
+    count?: number,
+    countTitle?: string
   ): void {
     const isActive =
-      this.filter.preset === key && !this.filter.tag && !this.filter.year;
+      this.filter.preset === key &&
+      (key === "search" || (!this.filter.tag && !this.filter.year));
     const el = this.sidebarEl.createDiv({
       cls: "memoria-nav-item" + (isActive ? " active" : ""),
     });
@@ -2275,7 +2649,8 @@ export class MemoriaView extends ItemView {
     setIcon(iconEl, icon);
     el.createSpan({ cls: "memoria-nav-text", text });
     if (count !== undefined) {
-      el.createSpan({ cls: "memoria-nav-count", text: String(count) });
+      const countEl = el.createSpan({ cls: "memoria-nav-count", text: String(count) });
+      if (countTitle) countEl.setAttr("title", countTitle);
     }
     el.addEventListener("click", () => {
       this.filter.preset = key;
@@ -2646,7 +3021,7 @@ export class MemoriaView extends ItemView {
         if (count > 0) {
           const dayMemos = memos.filter((m) => m.date === key);
           cell.addEventListener("mouseenter", () => {
-            this.showHeatmapTooltip(cell, key, dayMemos);
+            this.showHeatmapTooltip(cell, key, dayMemos, due);
           });
           cell.addEventListener("mouseleave", () => {
             this.hideHeatmapTooltip();
@@ -2668,19 +3043,92 @@ export class MemoriaView extends ItemView {
         if (count === 0) {
           const extra = due > 0 ? ` · ${t("agenda.dueThatDay")} ${due}` : "";
           cell.setAttr("title", `${key}  ${t("list.totalCount", { n: count })}${extra}`);
-        } else if (due > 0) {
-          cell.setAttr("title", `${key} · ${t("agenda.dueThatDay")} ${due}`);
         }
+        // 有笔记的格子只用自定义 tooltip；不能再加原生 title，
+        // 否则 hover 一会儿浏览器会再弹一层原生提示盖住它。
       }
     }
   }
 
   /** v2.0.0: 热力图格子的 hover tooltip（含那天的笔记数 + 首条预览） */
   private heatmapTooltipEl: HTMLElement | null = null;
+
+  /** 热力图预览的卡片时间：看板卡用原始创建时间，普通 memo 用日记时间。 */
+  private heatmapMemoTimestamp(memo: Memo): string {
+    const rawCreated = memo.boardCard?.created;
+    if (rawCreated) {
+      const created = new Date(rawCreated);
+      if (!Number.isNaN(created.getTime())) {
+        return `${fmtDateLocal(created)} ${this.formatClock(created)}`;
+      }
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(memo.date)) {
+      return `${memo.date} ${memo.time}`.trim();
+    }
+    return memo.time;
+  }
+
+  /** 热力图预览先压成卡片内容：保留任务列表的结构，去掉日期 token / 图片语法。 */
+  private heatmapPreviewMarkdown(memo: Memo): string {    const imgTag = t("list.imageHolder");
+    const lines = memo.content.replace(/\r\n/g, "\n").split("\n").map((line) => {
+      const task = line.match(/^(\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+)(.*)$/);
+      if (task) {
+        const text = task[2]
+          .replace(/^(?:[-*+]\s+\[[ xX]\]\s+)+/, "")
+          .trim();
+        // 卡片视图会把同一 memo 里的任务拍平展示；预览也保持一致，
+        // 否则缩进过的第二条任务会在 tooltip 里多一层缩进。
+        const marker = task[1].match(/\[[ xX]\]/)?.[0] ?? "[ ]";
+        return `- ${marker} ${stripDueMarkers(text)}`;
+      }
+      return stripDueMarkers(line);
+    });
+    return lines
+      .join("\n")
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, imgTag)
+      .replace(/!\[\[[^\]]+\]\]/g, imgTag)
+      .replace(/#[^\s#]+/g, "")
+      .trim();
+  }
+
+  /** 预览限高：每个任务最多两行；单卡最多 4 项，多卡时最多 3 项。 */
+  private limitHeatmapPreview(contentEl: HTMLElement, maxTasks = 4): void {
+    const items = Array.from(
+      contentEl.querySelectorAll<HTMLElement>("li.task-list-item")
+    );
+    // 给任务文字套一层 span，才能用 line-clamp 把超长任务压成两行，
+    // 否则第一条任务很长时会把后面的任务和“还有 N 项”挤出可视区。
+    for (const item of items) {
+      const input = Array.from(item.children).find(
+        (child): child is HTMLInputElement =>
+          child instanceof HTMLInputElement &&
+          child.classList.contains("task-list-item-checkbox")
+      );
+      const textWrap = activeDocument.createElement("span");
+      textWrap.className = "memoria-heatmap-tooltip-task-text";
+      for (const child of Array.from(item.childNodes)) {
+        if (child === input) continue;
+        textWrap.appendChild(child);
+      }
+      if (textWrap.childNodes.length > 0) {
+        item.appendChild(textWrap);
+      }
+    }
+    if (items.length <= maxTasks) return;
+    for (const item of items.slice(maxTasks)) {
+      item.remove();
+    }
+    contentEl.createDiv({
+      cls: "memoria-heatmap-tooltip-truncated",
+      text: t("list.heatmapMoreTasks", { n: items.length - maxTasks }),
+    });
+  }
+
   private showHeatmapTooltip(
     anchor: HTMLElement,
     dateKey: string,
-    memos: Memo[]
+    memos: Memo[],
+    dueCount = 0
   ): void {
     this.hideHeatmapTooltip();
     const tip = activeDocument.body.createDiv({ cls: "memoria-heatmap-tooltip" });
@@ -2690,24 +3138,45 @@ export class MemoriaView extends ItemView {
       cls: "memoria-heatmap-tooltip-count",
       text: t("list.totalCount", { n: memos.length }),
     });
-    // 首条 + 最多 2 条预览
+    if (dueCount > 0) {
+      tip.createDiv({
+        cls: "memoria-heatmap-tooltip-due",
+        text: `${t("agenda.dueThatDay")} ${dueCount}`,
+      });
+    }
+    // 首条 + 最多 2 条预览；多卡时每卡少放一项，避免 tooltip 过高。
     const preview = memos.slice(0, 2);
+    const maxTasksPerCard = preview.length > 1 ? 3 : 4;
     for (const m of preview) {
       const row = tip.createDiv({ cls: "memoria-heatmap-tooltip-row" });
-      row.createSpan({ cls: "memoria-heatmap-tooltip-time", text: m.time });
-      // 取前 50 字的纯内容（剥掉标签和图片语法）
-      const imgTag = t("list.imageHolder");
-      const snippet = m.content
-        .replace(/!\[[^\]]*\]\([^)]+\)/g, imgTag)
-        .replace(/!\[\[[^\]]+\]\]/g, imgTag)
-        .replace(/#[^\s#]+/g, "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 50);
-      row.createSpan({
-        cls: "memoria-heatmap-tooltip-text",
-        text: snippet || t("list.noText"),
+      // 和卡片一致：时间在上，正文在下。
+      row.createDiv({
+        cls: "memoria-heatmap-tooltip-time",
+        text: this.heatmapMemoTimestamp(m),
       });
+      if (m.boardCard) {
+        row.createDiv({
+          cls: "memoria-heatmap-tooltip-source",
+          text: `看板 · ${m.boardCard.boardName} · ${m.boardCard.column}`,
+        });
+      }
+      const contentEl = row.createDiv({ cls: "memoria-heatmap-tooltip-text" });
+      const markdown = this.heatmapPreviewMarkdown(m);
+      if (!markdown) {
+        contentEl.setText(t("list.noText"));
+      } else {
+        void MarkdownRenderer.render(
+          this.app,
+          markdown,
+          contentEl,
+          m.file,
+          this.childComponent
+        )
+          .then(() => this.limitHeatmapPreview(contentEl, maxTasksPerCard))
+          .catch(() => {
+            contentEl.setText(t("list.noText"));
+          });
+      }
     }
     if (memos.length > 2) {
       tip.createDiv({
@@ -2986,8 +3455,898 @@ export class MemoriaView extends ItemView {
     });
   }
 
+  /* ================= 检索（原「回顾」入口） ================= */
+
+  private searchHistoryQuery(): HistoryQuery {
+    return {
+      keyword: this.filter.keyword,
+      tags: this.searchState.tags,
+      untagged: this.searchState.untagged,
+      sources: this.searchState.sources,
+      dateRanges: this.searchState.dateRanges,
+      dateField: this.searchState.dateField,
+      statuses: this.searchState.statuses,
+      attributes: this.searchState.attributes,
+    };
+  }
+
+  private renderSearchPage(): void {
+    this.currentQuery = parseSearchQuery(this.filter.keyword);
+    const allMemos = this.getAllMemos();
+    const query = this.searchHistoryQuery();
+    const records = filterHistoryRecords(allMemos, query);
+    const tasks = filterHistoryTasks(allMemos, query);
+    const allCardCount = new Set<Memo>([
+      ...records.map((item) => item.memo),
+      ...tasks.map((item) => item.task.memo),
+    ]).size;
+    const totalTaskCount = allMemos.reduce(
+      (n, memo) => n + parseTasks(memo).length,
+      0
+    );
+
+    const head = this.listEl.createDiv({ cls: "memoria-search-head" });
+    const titleWrap = head.createDiv({ cls: "memoria-search-heading" });
+    titleWrap.createEl("h2", { text: t("sidebar.search") });
+    titleWrap.createDiv({
+      cls: "memoria-search-subtitle",
+      text: t("searchHistory.subtitle", {
+        memos: allMemos.length,
+        tasks: totalTaskCount,
+      }),
+    });
+
+    const bar = this.listEl.createDiv({ cls: "memoria-search-toolbar" });
+    this.renderSearchSourceFilter(bar, allMemos);
+    this.renderSearchTagFilter(bar, allMemos);
+    this.renderSearchAttributeFilter(bar, allMemos);
+    this.renderSearchTimeButton(bar);
+    if (this.searchState.tab === "task") {
+      this.renderSearchStatusFilter(bar);
+    }
+
+    this.renderSearchChips();
+    this.renderSearchTabs(records.length, tasks.length, allCardCount);
+    this.renderSearchResults(records, tasks);
+  }
+
+  private renderSearchSourceFilter(parent: HTMLElement, _memos: Memo[]): void {
+    const boards = this.plugin.boards.getCached().filter((b) => !b.system);
+    const known = new Set([MEMO_SOURCE, ...boards.map((b) => b.path)]);
+    this.searchState.sources = this.searchState.sources.filter((source) =>
+      known.has(source)
+    );
+    const options = [
+      { value: MEMO_SOURCE, label: t("searchHistory.sourceMemos") },
+      ...boards.map((board) => ({
+        value: board.path,
+        label: t("searchHistory.board", { name: board.name }),
+      })),
+    ];
+    this.renderSearchFilterButton(
+      parent,
+      t("searchHistory.source"),
+      this.searchState.sources.length > 0,
+      "layers",
+      (wrap) =>
+        this.renderSearchMultiPopover(
+          wrap,
+          options,
+          this.searchState.sources,
+          (values) => {
+            this.searchState.sources = values;
+            this.pageLimit = this.getInitialPageLimit();
+            this.renderList();
+          }
+        )
+    );
+  }
+
+  private renderSearchTagFilter(parent: HTMLElement, memos: Memo[]): void {
+    const tags = collectHistoryTags(memos);
+    for (const tag of this.searchState.tags) {
+      if (!tags.some((item) => item.tag === tag)) {
+        tags.unshift({ tag, count: 0 });
+      }
+    }
+    const noTagCount = memos.filter((memo) =>
+      memo.tags.every((tag) => RESERVED_TAGS.has(tag))
+    ).length;
+    const options = [
+      {
+        value: UNTAGGED_FILTER,
+        label: `${t("sidebar.noTag")} (${noTagCount})`,
+      },
+      ...tags.map((item) => ({
+        value: item.tag,
+        label: `#${item.tag}${item.count ? ` (${item.count})` : ""}`,
+      })),
+    ];
+    this.renderSearchFilterButton(
+      parent,
+      t("searchHistory.tag"),
+      this.searchState.untagged || this.searchState.tags.length > 0,
+      "tag",
+      (wrap) =>
+        this.renderSearchMultiPopover(
+          wrap,
+          options,
+          this.searchState.untagged
+            ? [UNTAGGED_FILTER]
+            : this.searchState.tags,
+          (values) => {
+            const untagged = values.includes(UNTAGGED_FILTER);
+            this.searchState.untagged = untagged;
+            this.searchState.tags = untagged
+              ? []
+              : values.filter((value) => value !== UNTAGGED_FILTER);
+            this.pageLimit = this.getInitialPageLimit();
+            this.renderList();
+          },
+          UNTAGGED_FILTER
+        )
+    );
+  }
+
+  private searchAttributeLabel(attribute: HistoryAttribute): string {
+    return attribute === "with-image"
+      ? t("sidebar.withImage")
+      : t("sidebar.withLink");
+  }
+
+  private renderSearchAttributeFilter(parent: HTMLElement, memos: Memo[]): void {
+    const withImageCount = memos.filter((memo) => memo.hasImage).length;
+    const withLinkCount = memos.filter((memo) => memo.hasLink).length;
+    const options: Array<{ value: HistoryAttribute; label: string }> = [
+      {
+        value: "with-image",
+        label: `${this.searchAttributeLabel("with-image")} (${withImageCount})`,
+      },
+      {
+        value: "with-link",
+        label: `${this.searchAttributeLabel("with-link")} (${withLinkCount})`,
+      },
+    ];
+    this.renderSearchFilterButton(
+      parent,
+      t("searchHistory.attribute"),
+      this.searchState.attributes.length > 0,
+      "filter",
+      (wrap) =>
+        this.renderSearchMultiPopover(
+          wrap,
+          options,
+          this.searchState.attributes,
+          (values) => {
+            this.searchState.attributes = values as HistoryAttribute[];
+            this.pageLimit = this.getInitialPageLimit();
+            this.renderList();
+          }
+        )
+    );
+  }
+
+  private renderSearchStatusFilter(parent: HTMLElement): void {
+    const options = [
+      { value: "open", label: t("searchHistory.statusOpen") },
+      { value: "done", label: t("searchHistory.statusDone") },
+    ];
+    this.renderSearchFilterButton(
+      parent,
+      t("searchHistory.status"),
+      this.searchState.statuses.length > 0,
+      "circle-check",
+      (wrap) =>
+        this.renderSearchMultiPopover(
+          wrap,
+          options,
+          this.searchState.statuses,
+          (values) => {
+            this.searchState.statuses = values as HistoryStatus[];
+            this.pageLimit = this.getInitialPageLimit();
+            this.renderList();
+          }
+        )
+    );
+  }
+
+  private renderSearchFilterButton(
+    parent: HTMLElement,
+    label: string,
+    active: boolean,
+    iconName: string,
+    renderPopover: (wrap: HTMLElement) => void
+  ): void {
+    const wrap = parent.createDiv({ cls: "memoria-search-filter-wrap" });
+    const btn = wrap.createEl("button", {
+      cls:
+        "memoria-search-control memoria-search-filter-btn" +
+        (active ? " is-active" : ""),
+      attr: { type: "button", "aria-label": label },
+    });
+    const icon = btn.createSpan({ cls: "memoria-search-filter-icon" });
+    setIcon(icon, iconName);
+    btn.createSpan({ text: label });
+    const chevron = btn.createSpan({ cls: "memoria-search-time-chevron" });
+    setIcon(chevron, "chevron-down");
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      if (Date.now() - this.searchPopoverDismissedAt < 150) return;
+      const wasOpen = !!wrap.querySelector(".memoria-search-filter-popover");
+      this.closeSearchPopovers();
+      if (wasOpen) return;
+      renderPopover(wrap);
+    });
+  }
+
+  private unregisterSearchPopover(): void {
+    if (this.searchPopoverDismiss) {
+      document.removeEventListener("pointerdown", this.searchPopoverDismiss, true);
+    }
+    if (this.searchPopoverEscape) {
+      document.removeEventListener("keydown", this.searchPopoverEscape, true);
+    }
+    this.searchPopoverDismiss = null;
+    this.searchPopoverEscape = null;
+  }
+
+  private closeSearchPopovers(): void {
+    this.unregisterSearchPopover();
+    this.containerEl
+      .querySelectorAll(
+        ".memoria-search-filter-popover, .memoria-search-time-popover"
+      )
+      .forEach((el) => el.remove());
+  }
+
+  private registerSearchPopover(wrap: HTMLElement, pop: HTMLElement): void {
+    this.unregisterSearchPopover();
+    const dismiss = (evt: PointerEvent) => {
+      const target = evt.target as Node;
+      if (wrap.contains(target) || pop.contains(target)) return;
+      this.searchPopoverDismissedAt = Date.now();
+      this.closeSearchPopovers();
+    };
+    const escape = (evt: KeyboardEvent) => {
+      if (evt.key !== "Escape") return;
+      this.closeSearchPopovers();
+    };
+    this.searchPopoverDismiss = dismiss;
+    this.searchPopoverEscape = escape;
+    window.setTimeout(() => {
+      document.addEventListener("pointerdown", dismiss, true);
+      document.addEventListener("keydown", escape, true);
+    }, 0);
+  }
+
+  private renderSearchMultiPopover(
+    wrap: HTMLElement,
+    options: Array<{ value: string; label: string }>,
+    selected: string[],
+    onApply: (values: string[]) => void,
+    exclusiveValue?: string
+  ): void {
+    const rect = wrap.getBoundingClientRect();
+    const rootRect = this.containerEl.getBoundingClientRect();
+    const pop = this.containerEl.createDiv({
+      cls: "memoria-search-filter-popover",
+    });
+    pop.style.position = "fixed";
+    pop.style.top = `${rect.bottom - rootRect.top + 5}px`;
+    pop.style.left = `${Math.max(
+      8,
+      Math.min(
+        rect.left - rootRect.left,
+        this.containerEl.clientWidth - 228
+      )
+    )}px`;
+    pop.addEventListener("mousedown", (evt) => evt.stopPropagation());
+    const draft = new Set(selected);
+    const commit = () => {
+      onApply(
+        options.map((option) => option.value).filter((value) => draft.has(value))
+      );
+    };
+    const list = pop.createDiv({ cls: "memoria-search-filter-list" });
+    const boxes = new Map<string, HTMLInputElement>();
+    if (!options.length) {
+      list.createDiv({
+        cls: "memoria-search-filter-empty",
+        text: t("searchHistory.noOptions"),
+      });
+    }
+    for (const option of options) {
+      const row = list.createEl("label", {
+        cls:
+          "memoria-search-filter-option" +
+          (exclusiveValue && option.value === exclusiveValue
+            ? " is-special"
+            : ""),
+      });
+      const checkbox = row.createEl("input", { attr: { type: "checkbox" } });
+      checkbox.checked = draft.has(option.value);
+      boxes.set(option.value, checkbox);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          draft.add(option.value);
+          if (exclusiveValue) {
+            if (option.value === exclusiveValue) {
+              for (const [value, box] of boxes) {
+                if (value === exclusiveValue) continue;
+                box.checked = false;
+                draft.delete(value);
+              }
+            } else {
+              const exclusiveBox = boxes.get(exclusiveValue);
+              if (exclusiveBox?.checked) {
+                exclusiveBox.checked = false;
+                draft.delete(exclusiveValue);
+              }
+            }
+          }
+        } else {
+          draft.delete(option.value);
+        }
+        commit();
+      });
+      row.createSpan({ text: option.label });
+    }
+    this.registerSearchPopover(wrap, pop);
+  }
+
+  private renderSearchTimeButton(parent: HTMLElement): void {
+    const wrap = parent.createDiv({ cls: "memoria-search-time-wrap" });
+    const btn = wrap.createEl("button", {
+      cls:
+        "memoria-search-control memoria-search-time-btn" +
+        (this.searchState.dateRanges.length ? " is-active" : ""),
+      attr: {
+        type: "button",
+        "aria-label": t("searchHistory.time"),
+      },
+    });
+    const icon = btn.createSpan({ cls: "memoria-search-time-icon" });
+    setIcon(icon, "calendar");
+    btn.createSpan({ text: t("searchHistory.time") });
+    const chevron = btn.createSpan({ cls: "memoria-search-time-chevron" });
+    setIcon(chevron, "chevron-down");
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      if (Date.now() - this.searchPopoverDismissedAt < 150) return;
+      const wasOpen = wrap.querySelector(".memoria-search-time-popover");
+      this.closeSearchPopovers();
+      if (wasOpen) return;
+      this.openSearchTimePopover(wrap);
+    });
+  }
+
+  private searchRangeText(range: HistoryDateRange): string {
+    const { from, to } = range;
+    let summary = "";
+    if (from && to) {
+      const year = from.slice(0, 4);
+      if (from === `${year}-01-01` && to === `${year}-12-31`) {
+        summary = t("searchHistory.yearLabel", { year });
+      } else {
+        summary = t("searchHistory.range", { from, to });
+      }
+    } else if (from) {
+      summary = t("searchHistory.since", { date: from });
+    } else if (to) {
+      summary = t("searchHistory.until", { date: to });
+    }
+    const field =
+      this.searchState.tab === "task" &&
+      this.searchState.dateField === "due"
+        ? ` · ${t("searchHistory.due")}`
+        : "";
+    return `${summary}${field}`;
+  }
+
+  private openSearchTimePopover(wrap: HTMLElement): void {
+    this.closeSearchPopovers();
+    const pop = wrap.createDiv({ cls: "memoria-search-time-popover" });
+    pop.addEventListener("mousedown", (evt) => evt.stopPropagation());
+
+    const now = new Date();
+    const today = fmtDateLocal(now);
+    const week = this.getWeekRange();
+    const year = now.getFullYear();
+    const monthEndDay = String(
+      new Date(year, now.getMonth() + 1, 0).getDate()
+    ).padStart(2, "0");
+    const thisMonthFrom = `${today.slice(0, 7)}-01`;
+    const thisMonthTo = `${today.slice(0, 7)}-${monthEndDay}`;
+
+    let draftFrom = "";
+    let draftTo = "";
+    let draftField = this.searchState.dateField;
+
+    const apply = (from: string, to: string, field = draftField) => {
+      this.searchState.dateField = field;
+      if (!from && !to) {
+        this.searchState.dateRanges = [];
+      } else if (
+        !this.searchState.dateRanges.some(
+          (range) => range.from === from && range.to === to
+        )
+      ) {
+        this.searchState.dateRanges = [
+          ...this.searchState.dateRanges,
+          { from, to },
+        ];
+      }
+      this.pageLimit = this.getInitialPageLimit();
+      this.closeSearchPopovers();
+      this.renderList();
+    };
+
+    const quick = pop.createDiv({ cls: "memoria-search-quick" });
+    const addQuick = (label: string, from: string, to: string) => {
+      const active =
+        !from && !to
+          ? this.searchState.dateRanges.length === 0
+          : this.searchState.dateRanges.some(
+              (range) => range.from === from && range.to === to
+            );
+      const btn = quick.createEl("button", {
+        cls: "memoria-search-quick-btn" + (active ? " active" : ""),
+        attr: { type: "button" },
+        text: label,
+      });
+      btn.addEventListener("click", () => apply(from, to));
+    };
+    addQuick(t("searchHistory.allTime"), "", "");
+    addQuick(t("searchHistory.today"), today, today);
+    addQuick(t("searchHistory.week"), week.start, week.end);
+    addQuick(t("searchHistory.month"), thisMonthFrom, thisMonthTo);
+    addQuick(
+      t("searchHistory.year"),
+      `${year}-01-01`,
+      `${year}-12-31`
+    );
+    addQuick(
+      t("searchHistory.lastYear"),
+      `${year - 1}-01-01`,
+      `${year - 1}-12-31`
+    );
+
+    const custom = pop.createDiv({ cls: "memoria-search-custom" });
+    const fromWrap = custom.createDiv({ cls: "memoria-search-date-field" });
+    fromWrap.createDiv({ cls: "memoria-search-date-label", text: t("searchHistory.start") });
+    const fromInput = fromWrap.createEl("input", {
+      cls: "memoria-search-date",
+      attr: { type: "date" },
+    });
+    fromInput.value = draftFrom;
+    fromInput.addEventListener("input", () => {
+      draftFrom = fromInput.value;
+    });
+
+    const toWrap = custom.createDiv({ cls: "memoria-search-date-field" });
+    toWrap.createDiv({ cls: "memoria-search-date-label", text: t("searchHistory.end") });
+    const toInput = toWrap.createEl("input", {
+      cls: "memoria-search-date",
+      attr: { type: "date" },
+    });
+    toInput.value = draftTo;
+    toInput.addEventListener("input", () => {
+      draftTo = toInput.value;
+    });
+
+    if (this.searchState.tab === "task") {
+      const fieldRow = pop.createDiv({ cls: "memoria-search-field-row" });
+      fieldRow.createDiv({
+        cls: "memoria-search-date-label",
+        text: t("searchHistory.dateField"),
+      });
+      const segmented = fieldRow.createDiv({ cls: "memoria-search-segmented" });
+      const createdBtn = segmented.createEl("button", {
+        cls: "memoria-search-segment" + (draftField === "created" ? " active" : ""),
+        attr: { type: "button" },
+        text: t("searchHistory.created"),
+      });
+      const dueBtn = segmented.createEl("button", {
+        cls: "memoria-search-segment" + (draftField === "due" ? " active" : ""),
+        attr: { type: "button" },
+        text: t("searchHistory.due"),
+      });
+      const syncField = () => {
+        createdBtn.toggleClass("active", draftField === "created");
+        dueBtn.toggleClass("active", draftField === "due");
+      };
+      createdBtn.addEventListener("click", () => {
+        draftField = "created";
+        syncField();
+      });
+      dueBtn.addEventListener("click", () => {
+        draftField = "due";
+        syncField();
+      });
+    }
+
+    const actions = pop.createDiv({ cls: "memoria-search-popover-actions" });
+    const cancel = actions.createEl("button", {
+      cls: "memoria-search-popover-cancel",
+      attr: { type: "button" },
+      text: t("searchHistory.cancel"),
+    });
+    cancel.addEventListener("click", () => this.closeSearchPopovers());
+    const applyBtn = actions.createEl("button", {
+      cls: "memoria-search-popover-apply",
+      attr: { type: "button" },
+      text: t("searchHistory.apply"),
+    });
+    applyBtn.addEventListener("click", () => {
+      if (draftFrom && draftTo && draftFrom > draftTo) {
+        [draftFrom, draftTo] = [draftTo, draftFrom];
+      }
+      apply(draftFrom, draftTo, draftField);
+    });
+    this.registerSearchPopover(wrap, pop);
+  }
+
+  private renderSearchChips(): void {
+    const boards = this.plugin.boards.getCached().filter((b) => !b.system);
+    const chips: Array<{ text: string; clear: () => void }> = [];
+    for (const source of this.searchState.sources) {
+      const board =
+        source === MEMO_SOURCE ? null : boards.find((b) => b.path === source);
+      chips.push({
+        text:
+          source === MEMO_SOURCE
+            ? t("searchHistory.sourceMemos")
+            : t("searchHistory.board", { name: board?.name ?? source }),
+        clear: () => {
+          this.searchState.sources = this.searchState.sources.filter(
+            (item) => item !== source
+          );
+        },
+      });
+    }
+    if (this.searchState.untagged) {
+      chips.push({
+        text: t("sidebar.noTag"),
+        clear: () => {
+          this.searchState.untagged = false;
+        },
+      });
+    }
+    for (const tag of this.searchState.tags) {
+      chips.push({
+        text: `#${tag}`,
+        clear: () => {
+          this.searchState.tags = this.searchState.tags.filter(
+            (item) => item !== tag
+          );
+        },
+      });
+    }
+    for (const attribute of this.searchState.attributes) {
+      chips.push({
+        text: this.searchAttributeLabel(attribute),
+        clear: () => {
+          this.searchState.attributes = this.searchState.attributes.filter(
+            (item) => item !== attribute
+          );
+        },
+      });
+    }
+    for (const range of this.searchState.dateRanges) {
+      chips.push({
+        text: this.searchRangeText(range),
+        clear: () => {
+          this.searchState.dateRanges = this.searchState.dateRanges.filter(
+            (item) => item !== range
+          );
+        },
+      });
+    }
+    if (this.searchState.tab === "task") {
+      for (const status of this.searchState.statuses) {
+        chips.push({
+          text:
+            status === "open"
+              ? t("searchHistory.statusOpen")
+              : t("searchHistory.statusDone"),
+          clear: () => {
+            this.searchState.statuses = this.searchState.statuses.filter(
+              (item) => item !== status
+            );
+          },
+        });
+      }
+    }
+    if (!chips.length) return;
+
+    const row = this.listEl.createDiv({ cls: "memoria-search-chips" });
+    row.createSpan({ cls: "memoria-search-chips-label", text: t("searchHistory.selected") });
+    for (const chip of chips) {
+      const el = row.createDiv({ cls: "memoria-search-chip" });
+      el.createSpan({ text: chip.text });
+      const x = el.createSpan({ cls: "memoria-search-chip-x", text: "×" });
+      x.addEventListener("click", (evt) => {
+        evt.stopPropagation();
+        chip.clear();
+        this.pageLimit = this.getInitialPageLimit();
+        this.renderList();
+      });
+    }
+    const clear = row.createEl("button", {
+      cls: "memoria-search-clear",
+      attr: { type: "button" },
+      text: t("searchHistory.clearAll"),
+    });
+    clear.addEventListener("click", () => {
+      this.resetSearchFilters(false);
+      this.renderList();
+    });
+  }
+
+  private renderSearchTabs(
+    recordCount: number,
+    taskCount: number,
+    allCardCount: number
+  ): void {
+    const tabs = this.listEl.createDiv({ cls: "memoria-search-tabs" });
+    const makeTab = (
+      tab: HistoryTab,
+      label: string,
+      count: number
+    ): void => {
+      const el = tabs.createEl("button", {
+        cls: "memoria-search-tab" + (this.searchState.tab === tab ? " active" : ""),
+        attr: { type: "button" },
+      });
+      el.createSpan({ text: label });
+      el.createSpan({ cls: "memoria-search-tab-count", text: String(count) });
+      el.addEventListener("click", () => {
+        if (this.searchState.tab === tab) return;
+        this.searchState.tab = tab;
+        if (tab !== "task" && this.searchState.dateField === "due") {
+          this.searchState.dateField = "created";
+        }
+        if (tab !== "task") {
+          this.searchState.statuses = [];
+        }
+        this.pageLimit = this.getInitialPageLimit();
+        this.renderList();
+      });
+    };
+    makeTab("all", t("searchHistory.all"), allCardCount);
+    makeTab("record", t("searchHistory.records"), recordCount);
+    makeTab("task", t("searchHistory.tasks"), taskCount);
+  }
+
+  private renderSearchResults(
+    records: ReturnType<typeof filterHistoryRecords>,
+    tasks: ReturnType<typeof filterHistoryTasks>
+  ): void {
+    const tab = this.searchState.tab;
+    const isTask = tab === "task";
+    const isAll = tab === "all";
+    const taskList = [...tasks].sort((a, b) => {
+      if (this.searchState.dateField === "due") {
+        const ad = a.date || "9999-99-99";
+        const bd = b.date || "9999-99-99";
+        return ad.localeCompare(bd) || a.task.text.localeCompare(b.task.text);
+      }
+      return (
+        (b.date || "").localeCompare(a.date || "") ||
+        a.task.text.localeCompare(b.task.text)
+      );
+    });
+    const recordList = [...records].sort(
+      (a, b) =>
+        (b.date || "").localeCompare(a.date || "") ||
+        (b.created || "").localeCompare(a.created || "")
+    );
+
+    const tasksByMemo = new Map<Memo, typeof taskList>();
+    for (const item of taskList) {
+      if (!tasksByMemo.has(item.task.memo)) tasksByMemo.set(item.task.memo, []);
+      tasksByMemo.get(item.task.memo)!.push(item);
+    }
+    const allEntries: Array<{
+      memo: Memo;
+      tasks: typeof taskList;
+      date: string;
+    }> = [];
+    const seen = new Set<Memo>();
+    for (const item of recordList) {
+      if (seen.has(item.memo)) continue;
+      seen.add(item.memo);
+      allEntries.push({
+        memo: item.memo,
+        tasks: tasksByMemo.get(item.memo) ?? [],
+        date: item.date,
+      });
+    }
+    for (const [memo, taskItems] of tasksByMemo) {
+      if (seen.has(memo)) continue;
+      seen.add(memo);
+      allEntries.push({
+        memo,
+        tasks: taskItems,
+        date: taskItems[0]?.date ?? "",
+      });
+    }
+    allEntries.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+
+    const total = isTask
+      ? taskList.length
+      : isAll
+        ? allEntries.length
+        : recordList.length;
+
+    if (!total) {
+      const empty = this.listEl.createDiv({ cls: "memoria-search-empty" });
+      const icon = empty.createDiv({ cls: "memoria-search-empty-icon" });
+      setIcon(icon, "search");
+      empty.createDiv({
+        cls: "memoria-search-empty-title",
+        text: t("searchHistory.empty"),
+      });
+      empty.createDiv({
+        cls: "memoria-search-empty-sub",
+        text: t("searchHistory.emptySub"),
+      });
+      const clear = empty.createEl("button", {
+        cls: "memoria-empty-btn",
+        attr: { type: "button" },
+      });
+      setIcon(clear.createSpan(), "rotate-ccw");
+      clear.createSpan({ text: t("searchHistory.clearAll") });
+      clear.addEventListener("click", () => {
+        this.resetSearchFilters(true);
+        this.renderList();
+      });
+      return;
+    }
+
+    const totalShown = Math.min(this.pageLimit, total);
+    const totalTaskCards = new Set(taskList.map((item) => item.task.memo)).size;
+    const meta = this.listEl.createDiv({ cls: "memoria-search-result-meta" });
+    meta.createSpan({
+      text: isTask
+        ? t("searchHistory.countTaskCards", {
+            tasks: total,
+            cards: totalTaskCards,
+          })
+        : isAll
+          ? t("searchHistory.countCards", { n: total })
+          : t("searchHistory.countRecords", { n: total }),
+    });
+    meta.createSpan({
+      cls: "memoria-search-result-shown",
+      text: t("searchHistory.showing", { shown: totalShown, total }),
+    });
+
+    if (isTask) {
+      // 任务结果按来源卡片聚合，和待办 / 今天视图保持一致：
+      // 同一张 memo 或同一张看板卡里的多个任务只出现一张卡，不再拆成多条任务行。
+      const entries = [...tasksByMemo.entries()]
+        .map(([memo, items]) => ({ memo, items, date: items[0]?.date ?? "" }))
+        .sort((a, b) => {
+          if (this.searchState.dateField === "due") {
+            const ad = a.date || "9999-99-99";
+            const bd = b.date || "9999-99-99";
+            return ad.localeCompare(bd);
+          }
+          return (b.date || "").localeCompare(a.date || "");
+        });
+
+      const groups = new Map<string, typeof entries>();
+      for (const entry of entries.slice(0, totalShown)) {
+        const group = entry.date ? entry.date.slice(0, 7) : "none";
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group)!.push(entry);
+      }
+      for (const [group, groupEntries] of groups) {
+        const groupEl = this.listEl.createDiv({ cls: "memoria-search-group" });
+        groupEl.createDiv({
+          cls: "memoria-search-group-title",
+          text:
+            group === "none"
+              ? t("searchHistory.noDate")
+              : `${group.slice(0, 4)} 年 ${Number(group.slice(5, 7))} 月`,
+        });
+        for (const entry of groupEntries) {
+          this.renderMemoCard(groupEl, entry.memo, true);
+        }
+      }
+    } else if (isAll) {
+      // 全部：按来源卡片去重，一张 memo / 看板卡只出现一次。
+      // 命中任务的卡按任务卡展示，只有记录命中的卡按记录卡展示。
+      const groups = new Map<string, typeof allEntries>();
+      for (const entry of allEntries.slice(0, totalShown)) {
+        const group = entry.date ? entry.date.slice(0, 7) : "none";
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group)!.push(entry);
+      }
+      for (const [group, groupEntries] of groups) {
+        const groupEl = this.listEl.createDiv({ cls: "memoria-search-group" });
+        groupEl.createDiv({
+          cls: "memoria-search-group-title",
+          text:
+            group === "none"
+              ? t("searchHistory.noDate")
+              : `${group.slice(0, 4)} 年 ${Number(group.slice(5, 7))} 月`,
+        });
+        for (const entry of groupEntries) {
+          this.renderMemoCard(groupEl, entry.memo, entry.tasks.length > 0);
+        }
+      }
+    } else {
+      const groups = new Map<string, typeof recordList>();
+      for (const item of recordList.slice(0, totalShown)) {
+        const group = item.date || "none";
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group)!.push(item);
+      }
+      for (const [group, items] of groups) {
+        const groupEl = this.listEl.createDiv({ cls: "memoria-search-group" });
+        groupEl.createDiv({
+          cls: "memoria-search-group-title",
+          text: group === "none" ? t("searchHistory.noDate") : group,
+        });
+        for (const item of items) {
+          this.renderMemoCard(groupEl, item.memo);
+        }
+      }
+    }
+
+    if (total > totalShown) {
+      const more = this.listEl.createEl("button", {
+        cls: "memoria-search-more",
+        attr: { type: "button" },
+      });
+      more.createSpan({ text: t("searchHistory.loadMore") });
+      more.createSpan({
+        cls: "memoria-search-more-count",
+        text: t("searchHistory.remaining", { n: total - totalShown }),
+      });
+      more.addEventListener("click", () => {
+        this.pageLimit += this.getInitialPageLimit();
+        this.renderList();
+      });
+    }
+  }
+
+  private resetAdvancedSearchState(): void {
+    this.searchState.tab = "all";
+    this.searchState.sources = [];
+    this.searchState.tags = [];
+    this.searchState.untagged = false;
+    this.searchState.attributes = [];
+    this.searchState.dateRanges = [];
+    this.searchState.dateField = "created";
+    this.searchState.statuses = [];
+  }
+
+  private resetSearchFilters(includeKeyword: boolean): void {
+    this.filter.tag = null;
+    this.filter.year = null;
+    this.filter.date = null;
+    this.searchState.sources = [];
+    this.searchState.tags = [];
+    this.searchState.untagged = false;
+    this.searchState.attributes = [];
+    this.searchState.dateRanges = [];
+    this.searchState.dateField = "created";
+    this.searchState.statuses = [];
+    if (includeKeyword) {
+      this.filter.keyword = "";
+      if (this.searchEl) this.searchEl.value = "";
+    }
+    this.pageLimit = this.getInitialPageLimit();
+  }
+
   private getBaseFilteredMemos(): Memo[] {
-    const all = this.store.getAll();
+    // 待办页由 collectOpenTasks + boards.allTasks() 统一生成任务级看板，
+    // 这里只用来源 memo，避免看板任务被重复计入；其余视图统一包含看板卡片。
+    const all =
+      this.filter.preset === "todo" ? this.store.getAll() : this.getAllMemos();
 
     // v2.0.0: 新的高级搜索语法（兼容旧的"#tag 关键词"）
     //   - 关键词 AND：`量子 工作室`
@@ -3012,10 +4371,11 @@ export class MemoriaView extends ItemView {
         if (!hit) return false;
       }
 
-      // 高级查询匹配（零筛选条件时直接通过）
-      if (
-        !matchesQuery(memo.content, memo.tags, memo.date, query)
-      ) {
+      // 高级查询匹配（零筛选条件时直接通过）；看板卡片把看板名/列名也纳入搜索
+      const searchable = memo.boardCard
+        ? `${memo.content}\n${memo.boardCard.boardName}\n${memo.boardCard.column}`
+        : memo.content;
+      if (!matchesQuery(searchable, memo.tags, memo.date, query)) {
         return false;
       }
       return true;
@@ -3025,12 +4385,10 @@ export class MemoriaView extends ItemView {
     if (this.filter.preset === "today") {
       result = result.filter((m) => m.date === todayStr);
     } else if (this.filter.preset === "week") {
-      const now = new Date();
-      const monday = new Date(now);
-      const dow = (now.getDay() + 6) % 7;
-      monday.setDate(now.getDate() - dow);
-      monday.setHours(0, 0, 0, 0);
-      result = result.filter((m) => m.datetime >= monday);
+      const week = this.getWeekRange();
+      result = result.filter(
+        (m) => m.date >= week.start && m.date <= week.end
+      );
     } else if (this.filter.preset === "on-this-day") {
       // v1.1.7: 过去的今天 —— 往年同月同日（不含今年今天本身）
       const now = new Date();
@@ -3079,6 +4437,7 @@ export class MemoriaView extends ItemView {
     return result;
   }
   private renderList(): void {
+    const wasSearchMode = this.contentEl.hasClass("memoria-search-mode");
     this.listEl.empty();
     this.childComponent.unload();
     this.childComponent = new Component();
@@ -3086,12 +4445,50 @@ export class MemoriaView extends ItemView {
 
     // v2.0.0: 根据 settings.density 切换紧凑/宽松 class
     this.listEl.toggleClass("is-compact", this.settings.density === "compact");
+    this.contentEl.toggleClass(
+      "memoria-search-mode",
+      this.filter.preset === "search"
+    );
+    this.listEl.toggleClass(
+      "memoria-search-page",
+      this.filter.preset === "search"
+    );
+    if (wasSearchMode && this.filter.preset !== "search") {
+      this.closeSearchPopovers();
+      this.resetAdvancedSearchState();
+    }
+    this.updateAdvancedSearchUi();
+    if (this.filter.preset === "search") {
+      this.renderSearchPage();
+      return;
+    }
 
     // v2.0.13: filter.tag 变化时同步 placeholder 提示
     //   （在 renderList 这个统一入口里调，所有 filter 变更路径都能覆盖）
     this.updateEditBanner();
 
-    const memos = this.getFilteredMemos();
+    let memos = this.getFilteredMemos();
+    const agendaView =
+      this.filter.preset === "today" ||
+      this.filter.preset === "week" ||
+      !!this.filter.date;
+    if (agendaView) {
+      let start: string | null = null;
+      let end: string | null = null;
+      if (this.filter.preset === "today") {
+        end = fmtDateLocal(new Date());
+      } else if (this.filter.preset === "week") {
+        const week = this.getWeekRange();
+        start = week.start;
+        end = week.end;
+      } else if (this.filter.date) {
+        start = this.filter.date;
+        end = this.filter.date;
+      }
+      const agendaKeys = this.getTaskKeysForRange(start, end);
+      // 纯任务笔记已经由任务卡代表，不再重复渲染一张笔记卡
+      memos = memos.filter((m) => !this.isTaskOnlyMemo(m, agendaKeys));
+    }
 
     const meta = this.listEl.createDiv({ cls: "memoria-list-meta" });
     meta.createDiv({
@@ -3110,9 +4507,13 @@ export class MemoriaView extends ItemView {
       });
       this.renderReviewToolbar(this.listEl);
     }
-    // Memoria+：今天 / 指定日期视图 = 议程层（今日待办 / 逾期 / 该日到期）+ 原有笔记流
+    // Memoria+：今天 / 本周 / 指定日期视图 = 议程层（待办任务）+ 原有笔记流
     let agendaShown = false;
-    if (this.filter.preset === "today" || this.filter.date) {
+    if (
+      this.filter.preset === "today" ||
+      this.filter.preset === "week" ||
+      this.filter.date
+    ) {
       agendaShown = this.renderAgendaSections(memos.length);
     }
 
@@ -3174,11 +4575,15 @@ export class MemoriaView extends ItemView {
       return;
     }
 
-    // Memoria+：今天视图在议程之后加一条分隔标题
-    if (agendaShown && this.filter.preset === "today") {
+    // Memoria+：今天 / 本周视图在议程之后加一条分隔标题
+    if (agendaShown && (this.filter.preset === "today" || this.filter.preset === "week")) {
       this.listEl
         .createDiv({ cls: "memoria-day-head memoria-agenda-divider" })
-        .setText(t("agenda.memosToday"));
+        .setText(
+          this.filter.preset === "week"
+            ? t("agenda.memosWeek")
+            : t("agenda.memosToday")
+        );
     }
 
     // 分离置顶笔记和其他笔记
@@ -3236,6 +4641,153 @@ export class MemoriaView extends ItemView {
     }
   }
 
+  /** 当前 ISO 周（周一 00:00 到周日 23:59）的日期边界 */
+  private getWeekRange(): { start: string; end: string } {
+    const now = new Date();
+    const monday = new Date(now);
+    const dow = (now.getDay() + 6) % 7; // 周一 = 0
+    monday.setDate(now.getDate() - dow);
+    monday.setHours(0, 0, 0, 0);
+    const sunday = new Date(monday);
+    sunday.setDate(monday.getDate() + 6);
+    return { start: fmtDateLocal(monday), end: fmtDateLocal(sunday) };
+  }
+
+  private taskKey(task: ParsedTask): string {
+    return `${task.memo.file}\u0000${task.rawText}`;
+  }
+
+  /** 某个日期范围内（null = 不限）所有已渲染任务的 key */
+  private getTaskKeysForRange(
+    start: string | null,
+    end: string | null
+  ): Set<string> {
+    const keys = new Set<string>();
+    for (const [date, tasks] of this.buildDueMap()) {
+      if (start && date < start) continue;
+      if (end && date > end) continue;
+      for (const task of tasks) keys.add(this.taskKey(task));
+    }
+    return keys;
+  }
+
+  /** 内容只剩任务行（可以有多个任务），没有普通正文 */
+  private isPureTaskMemo(memo: Memo): boolean {
+    const tasks = parseTasks(memo);
+    if (tasks.length === 0) return false;
+    const nonTaskText = memo.content
+      .split(/\r?\n/)
+      .filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        return !/^\s*[-*+]\s+\[[ xX]\]\s+/.test(line);
+      })
+      .join("")
+      .trim();
+    return nonTaskText.length === 0;
+  }
+
+  /** 多任务 memo 的展示副本：折叠重复的 `- [ ] - [ ]`，并把任务日期收成卡片级胶囊。
+   *  源 memo 不改写，只影响这张聚合卡的 Markdown 渲染。 */
+  private buildAggregatedTaskMemo(memo: Memo): Memo {
+    const content = memo.content
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => {
+        let next = line.replace(
+          /^(\s*[-*+]\s+\[[ xX]\]\s+)(?:[-*+]\s+\[[ xX]\]\s+)+/,
+          "$1"
+        );
+        if (/^\s*[-*+]\s+\[[ xX]\]\s+/.test(next)) {
+          next = stripDueMarkers(next);
+        }
+        return next;
+      })
+      .join("\n");
+    return { ...memo, content };
+  }
+
+  /** 聚合任务卡的底部信息：一张卡只显示一个日期胶囊 + 来源。 */
+  private renderAggregatedTaskMeta(
+    card: HTMLElement,
+    tasks: ParsedTask[],
+    memo: Memo
+  ): void {
+    const meta = card.createDiv({
+      cls: "memoria-task-meta memoria-memo-task-card-meta",
+    });
+    const dueTask = tasks.find((task) => task.due);
+    const dueDate = memo.due?.date ?? dueTask?.due;
+    const dueTime = memo.due?.date ? memo.due.time : dueTask?.dueTime;
+    const dueEndTime = memo.due?.date ? null : dueTask?.dueEndTime;
+    if (dueDate) {
+      const chip = meta.createSpan({
+        cls: "memoria-task-chip memoria-task-due",
+        text: `📅 ${formatDueDay(dueDate)}${
+          dueTime ? ` ${dueTime}${dueEndTime ? `-${dueEndTime}` : ""}` : ""
+        }`,
+      });
+      const anyOpen = tasks.some((task) => !task.checked);
+      if (anyOpen) {
+        if (dueDate < fmtDateLocal(new Date())) {
+          chip.addClass("is-late");
+          chip.addClass("is-overdue");
+        } else if (dueDate === fmtDateLocal(new Date())) {
+          chip.addClass("is-today");
+        }
+      }
+    }
+    const src = meta.createSpan({ cls: "memoria-task-src" });
+    const srcIcon = src.createSpan({ cls: "memoria-chip-icon" });
+    setIcon(srcIcon, "file-text");
+    src.createSpan({ text: "笔记" });
+  }
+
+  /** 普通笔记卡上的整卡到期胶囊。 */
+  private renderMemoDueChip(
+    card: HTMLElement,
+    memo: Memo,
+    tasks: ParsedTask[]
+  ): void {
+    if (!memo.due?.date) return;
+    const row = card.createDiv({ cls: "memoria-card-due-row" });
+    const chip = row.createSpan({
+      cls: "memoria-task-chip memoria-task-due",
+      text: `📅 ${formatDueDay(memo.due.date)}${
+        memo.due.time ? ` ${memo.due.time}` : ""
+      }`,
+    });
+    const hasOpenTask = tasks.some((task) => !task.checked);
+    if (hasOpenTask) {
+      const today = fmtDateLocal(new Date());
+      if (memo.due.date < today) {
+        chip.addClass("is-late");
+        chip.addClass("is-overdue");
+      } else if (memo.due.date === today) {
+        chip.addClass("is-today");
+      }
+    }
+  }
+
+  /** 内容只剩任务行、且这些任务都已在议程里出现的 memo，避免任务卡+笔记卡重复 */
+  private isTaskOnlyMemo(memo: Memo, agendaKeys: Set<string>): boolean {
+    // 有卡片级时间的卡需要整卡出现在今天视图，不能按任务行隐藏。
+    if (memo.boardCard?.due) return false;
+    // 看板任务卡：未完成且已经出现在议程里时，不再在“今天写的/本周写的”重复渲染；
+    // 已完成任务不在议程里，保留下方划掉显示，和纯任务 memo 的行为一致。
+    if (memo.boardCard?.type === "task") {
+      const openTasks = parseTasks(memo).filter((task) => !task.checked);
+      if (openTasks.length === 0) return false;
+      return openTasks.every((task) => agendaKeys.has(this.taskKey(task)));
+    }
+    if (!this.isPureTaskMemo(memo)) return false;
+    const openTasks = parseTasks(memo).filter((task) => !task.checked);
+    if (openTasks.length === 0) return false;
+    // 议程现在会把同一 memo 的多个任务聚合成一张卡，所以只要有一条任务
+    // 已进入议程，就不要再在下面渲染同一张 memo 卡，避免重复。
+    return openTasks.some((task) => agendaKeys.has(this.taskKey(task)));
+  }
+
   /** Memoria+：把所有未完成任务按到期日归档（日历 / 今天视图共用） */
   private buildDueMap(): Map<string, ParsedTask[]> {
     const map = new Map<string, ParsedTask[]>();
@@ -3259,10 +4811,28 @@ export class MemoriaView extends ItemView {
     const head = group.createDiv({ cls: "memoria-task-head" });
     head.createSpan({ cls: "memoria-task-head-title", text: title });
     head.createSpan({ cls: "memoria-task-head-count", text: String(tasks.length) });
-    for (const task of tasks) this.renderTaskRow(group, task);
+    // 同一张 memo 有多个任务时在议程里也整卡展示，避免“今天/逾期”区块再次拆卡。
+    const byMemo = new Map<Memo, ParsedTask[]>();
+    for (const task of tasks) {
+      const list = byMemo.get(task.memo) ?? [];
+      list.push(task);
+      byMemo.set(task.memo, list);
+    }
+    const entries = [...byMemo.entries()].sort((a, b) =>
+      compareTasks(a[1][0], b[1][0])
+    );
+    for (const [memo, list] of entries) {
+      // 即便本节只命中该 memo 的一条任务，只要 memo 里还有其它任务，
+      // 也要整卡展示，否则第二条任务会被 isTaskOnlyMemo 一起隐藏掉。
+      if (list.length > 1 || parseTasks(memo).length > 1) {
+        this.renderMemoCard(group, memo, true);
+      } else {
+        this.renderTaskRow(group, list[0]);
+      }
+    }
   }
 
-  /** Memoria+：今天 / 指定日期视图顶部的议程层。
+  /** Memoria+：今天 / 本周 / 指定日期视图顶部的议程层。
    *  返回是否渲染了任何区块（供空状态判断）。 */
   private renderAgendaSections(memoCount = 0): boolean {
     const dueMap = this.buildDueMap();
@@ -3290,6 +4860,44 @@ export class MemoriaView extends ItemView {
           `⚠️ ${t("agenda.overdue")}`,
           "memoria-task-overdue"
         );
+        shown = true;
+      }
+      const taskCount = todayTasks.length + overdue.length;
+      if (taskCount) {
+        const metaLeft = this.listEl.querySelector(".memoria-list-meta-left");
+        if (metaLeft) {
+          metaLeft.setText(
+            `☀️ ${t("sidebar.today")} · ${t("agenda.meta", {
+              notes: memoCount,
+              tasks: taskCount,
+            })}`
+          );
+        }
+      }
+    }
+
+    if (this.filter.preset === "week") {
+      const week = this.getWeekRange();
+      const weekTasks: ParsedTask[] = [];
+      for (const [date, arr] of dueMap) {
+        if (date >= week.start && date <= week.end) weekTasks.push(...arr);
+      }
+      weekTasks.sort(compareTasks);
+      if (weekTasks.length) {
+        this.renderTaskSection(
+          weekTasks,
+          `📅 ${t("agenda.week")}`,
+          "memoria-task-week"
+        );
+        const metaLeft = this.listEl.querySelector(".memoria-list-meta-left");
+        if (metaLeft) {
+          metaLeft.setText(
+            `📅 ${t("sidebar.week")} · ${t("agenda.meta", {
+              notes: memoCount,
+              tasks: weekTasks.length,
+            })}`
+          );
+        }
         shown = true;
       }
     }
@@ -3320,12 +4928,38 @@ export class MemoriaView extends ItemView {
   }
 
   /**
-   * Memoria+：待办看板。
-   * 把 memo 里的 `- [ ]` 拆成任务，按 逾期 / 今天 / 明天 / 一周内 / 更晚 / 无日期 分组，
-   * 组内按「日期 → 优先级」排序。这样一眼能看出哪件急、哪件重要。
+   * Memoria+：待办看板。按 memo（卡片）聚合，而不是把一条 memo 里的多个任务拆成多张卡；
+   * 卡片内仍保留全部任务复选框。分组按卡片里最靠前的一条未完成任务决定，
+   * 这样「逾期 / 今天 / 明天 / 一周内 / 更晚 / 无日期」仍然可用。
    */
   private renderTaskBoard(memos: Memo[]): void {
-    const buckets = collectOpenTasks(memos, this.plugin.boards.allTasks());
+    const groups = new Map<Memo, ParsedTask[]>();
+    for (const memo of memos) {
+      const tasks = parseTasks(memo).filter((task) => !task.checked);
+      if (tasks.length) groups.set(memo, tasks);
+    }
+    // 看板里的任务卡不是 MemoStore 的 memo，需要补进来；每条看板任务本身就是一张卡。
+    for (const task of this.plugin.boards.allTasks()) {
+      if (task.checked) continue;
+      const existing = groups.get(task.memo);
+      if (existing) existing.push(task);
+      else groups.set(task.memo, [task]);
+    }
+
+    const entries = [...groups.entries()].map(([memo, tasks]) => {
+      const sorted = [...tasks].sort(compareTasks);
+      const bucket =
+        BUCKET_ORDER.find((b) => sorted.some((task) => bucketOf(task) === b)) ?? "none";
+      return { memo, tasks: sorted, bucket };
+    });
+    const totalTasks = entries.reduce((n, entry) => n + entry.tasks.length, 0);
+    const meta = this.listEl.querySelector(".memoria-list-meta-left");
+    if (meta) {
+      meta.setText(
+        `${t("sidebar.todo")} · ${entries.length} 张卡片 · ${totalTasks} 个任务`
+      );
+    }
+
     const labels: Record<TaskBucket, string> = {
       overdue: t("todo.bucket.overdue"),
       today: t("todo.bucket.today"),
@@ -3334,24 +4968,66 @@ export class MemoriaView extends ItemView {
       later: t("todo.bucket.later"),
       none: t("todo.bucket.none"),
     };
-    const all = BUCKET_ORDER.reduce((n, b) => n + buckets.get(b)!.length, 0);
-    const meta = this.listEl.querySelector(".memoria-list-meta-left");
-    if (meta) meta.setText(`${t("sidebar.todo")} · 共 ${all} 个任务`);
-
     for (const bucket of BUCKET_ORDER) {
-      const list = buckets.get(bucket)!;
+      const list = entries.filter((entry) => entry.bucket === bucket);
       if (!list.length) continue;
-      this.renderTaskSection(list, labels[bucket], `memoria-task-${bucket}`);
+      list.sort((a, b) => compareTasks(a.tasks[0], b.tasks[0]));
+      const section = this.listEl.createDiv({
+        cls: `memoria-task-group memoria-task-${bucket}`,
+      });
+      const head = section.createDiv({ cls: "memoria-task-head" });
+      head.createSpan({ cls: "memoria-task-head-title", text: labels[bucket] });
+      head.createSpan({
+        cls: "memoria-task-head-count",
+        text: String(list.length),
+      });
+      for (const entry of list) this.renderMemoCard(section, entry.memo, true);
     }
   }
 
   private renderTaskRow(parent: HTMLElement, task: ParsedTask): void {
-    const bucket = bucketOf(task);
+    const cardDue = task.memo.due;
+    const dueDate = cardDue?.date ?? task.due;
+    const dueTime = cardDue?.date ? cardDue.time ?? null : task.dueTime;
+    const dueEndTime = cardDue?.date ? null : task.dueEndTime;
+    const dueReminder = cardDue?.date ? cardDue.reminder ?? null : task.reminder;
+    const dueRepeat = cardDue?.date ? cardDue.repeat ?? null : task.repeat;
+    const bucket = dueDate
+      ? bucketOf({
+          ...task,
+          due: dueDate,
+          dueTime,
+          dueEndTime,
+        })
+      : bucketOf(task);
     const row = parent.createDiv({ cls: "memoria-task-row" });
+    if (task.checked) row.addClass("is-done");
     if (bucket === "overdue") row.addClass("is-overdue");
     if (task.priority !== "none") row.addClass(`prio-${task.priority}`);
 
-    const box = row.createEl("input", { type: "checkbox", cls: "memoria-task-check" });
+    // 和笔记卡一致：顶部显示创建日期时间。
+    // 看板任务卡在笔记流里会按到期日重排 memo.date，所以优先用卡片原始创建时间。
+    let createdText = "";
+    const rawCreated = task.memo.boardCard?.created;
+    if (rawCreated) {
+      const created = new Date(rawCreated);
+      if (!Number.isNaN(created.getTime())) {
+        createdText = `${fmtDateLocal(created)} ${this.formatClock(created)}`;
+      }
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(task.memo.date)) {
+      createdText = `${task.memo.date} ${task.memo.time}`.trim();
+    }
+    if (createdText) {
+      const top = row.createDiv({ cls: "memoria-task-top" });
+      top.createSpan({
+        cls: "memoria-card-time memoria-task-created",
+        text: createdText,
+      });
+    }
+
+    const main = row.createDiv({ cls: "memoria-task-main" });
+    const box = main.createEl("input", { type: "checkbox", cls: "memoria-task-check" });
+    box.checked = task.checked;
     box.addEventListener("click", (e) => e.stopPropagation());
     box.addEventListener("change", () => {
       const isBoard = this.plugin.boards.isBoardPath(task.memo.file);
@@ -3365,8 +5041,32 @@ export class MemoriaView extends ItemView {
         });
     });
 
-    const body = row.createDiv({ cls: "memoria-task-body" });
-    const title = body.createDiv({ cls: "memoria-task-text", text: task.text });
+    const body = main.createDiv({ cls: "memoria-task-body" });
+    // 任务行和笔记卡统一：标签从正文里剥离出来渲染成胶囊，避免显示成纯文本 #tag。
+    const { text: taskNoTags, tags: taskTags } = this.stripTags(task.text);
+    const { text: taskText, images: titleImages } = extractImages(
+      this.app,
+      taskNoTags,
+      task.memo.file
+    );
+    const bodyMarkdown = task.body.join("\n").trim();
+    const { text: bodyText, images: bodyImages } = extractImages(
+      this.app,
+      bodyMarkdown,
+      task.memo.file
+    );
+    const visibleTaskTags = taskTags.filter((tag) => !RESERVED_TAGS.has(tag));
+    const title = body.createDiv({
+      cls: "memoria-task-text",
+      text: taskText || "（无内容）",
+    });
+    if (this.currentQuery.includeTerms.length > 0) {
+      this.highlightSearchTerms(title, this.currentQuery.includeTerms);
+    }
+    // 标题里的图片仍用网格兜底；正文里的图片放在正文 Markdown 原位置渲染。
+    if (titleImages.length) {
+      renderImageGrid(body, titleImages, (idx) => openLightbox(titleImages, idx));
+    }
     title.addEventListener("click", () => {
       if (this.plugin.boards.isBoardPath(task.memo.file)) {
         void this.plugin.activateBoardView(task.memo.file);
@@ -3374,20 +5074,62 @@ export class MemoriaView extends ItemView {
       }
       void this.openInFile(task.memo);
     });
+    if (bodyMarkdown) {
+      if (bodyText.trim()) {
+        const content = body.createDiv({ cls: "memoria-task-content" });
+        void MarkdownRenderer.render(
+          this.app,
+          normalizeForRender(bodyMarkdown),
+          content,
+          task.memo.file,
+          this.childComponent
+        ).then(() => {
+          // 正文里的 [[双链]]、外链和宽表格也要和笔记卡一样可用。
+          this.bindInternalLinks(content, task.memo);
+          this.wrapWideTables(content);
+          bindInlineImageZoom(content, bodyImages);
+          if (this.currentQuery.includeTerms.length > 0) {
+            this.highlightSearchTerms(content, this.currentQuery.includeTerms);
+          }
+        }).catch((err: unknown) => {
+          console.error("[Memoria] Failed to render task body:", err);
+        });
+      } else if (bodyImages.length) {
+        renderImageGrid(body, bodyImages, (idx) => openLightbox(bodyImages, idx));
+      }
+    }
 
     const meta = body.createDiv({ cls: "memoria-task-meta" });
-    if (task.due) {
+    if (task.isPinned || task.isStarred) {
+      const flags = meta.createSpan({ cls: "memoria-task-flags" });
+      if (task.isPinned) {
+        const pin = flags.createSpan({ cls: "memoria-task-flag" });
+        setIcon(pin, "pin");
+        pin.setAttr("aria-label", t("card.pinnedMark"));
+      }
+      if (task.isStarred) {
+        const star = flags.createSpan({ cls: "memoria-task-flag" });
+        setIcon(star, "star");
+        star.setAttr("aria-label", t("card.starredMark"));
+      }
+    }
+    if (dueDate) {
       const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-due" });
-      const icon = chip.createSpan({ cls: "memoria-chip-icon" });
-      setIcon(icon, "calendar");
       chip.createSpan({
-        text: `${task.due}${
-          task.dueTime
-            ? ` ${task.dueTime}${task.dueEndTime ? `-${task.dueEndTime}` : ""}`
+        text: `📅 ${formatDueDay(dueDate)}${
+          dueTime
+            ? ` ${dueTime}${dueEndTime ? `-${dueEndTime}` : ""}`
             : ""
         }`,
       });
-      if (bucket === "overdue") chip.addClass("is-late");
+      if (!task.checked) {
+        if (bucket === "overdue") {
+          chip.addClass("is-late");
+          chip.addClass("is-overdue");
+        } else if (bucket === "today") {
+          chip.addClass("is-today");
+        }
+      }
     }
     if (task.priority !== "none") {
       meta.createSpan({
@@ -3395,22 +5137,67 @@ export class MemoriaView extends ItemView {
         text: `⚑ ${PRIORITY_LABEL[task.priority]}`,
       });
     }
-    if (task.reminder) {
+    if (dueReminder) {
       const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-remind" });
       const icon = chip.createSpan({ cls: "memoria-chip-icon" });
       setIcon(icon, "bell");
-      chip.createSpan({ text: task.reminder });
+      chip.createSpan({ text: dueReminder });
     }
-    if (task.repeat) {
+    if (dueRepeat) {
       const chip = meta.createSpan({ cls: "memoria-task-chip memoria-task-repeat" });
       const icon = chip.createSpan({ cls: "memoria-chip-icon" });
       setIcon(icon, "repeat");
-      chip.createSpan({ text: task.repeat });
+      chip.createSpan({ text: dueRepeat });
     }
     const fromBoard = this.plugin.boards.isBoardPath(task.memo.file);
-    meta.createSpan({
+    const boardName = task.memo.boardCard?.boardName ?? task.memo.date;
+    const src = meta.createSpan({
       cls: `memoria-task-src${fromBoard ? " is-board" : ""}`,
-      text: fromBoard ? `看板 · ${task.memo.date}` : `${task.memo.date} ${task.memo.time}`,
+    });
+    const srcIcon = src.createSpan({ cls: "memoria-chip-icon" });
+    setIcon(srcIcon, fromBoard ? "square-kanban" : "file-text");
+    src.createSpan({
+      text: fromBoard ? `看板 · ${boardName}` : "笔记",
+    });
+
+    if (visibleTaskTags.length) {
+      // 标签和来源放在同一行，避免来源、标签各占一行浪费垂直空间。
+      const tagGroup = meta.createSpan({ cls: "memoria-task-tags" });
+      for (const tag of visibleTaskTags) {
+        const pill = tagGroup.createSpan({
+          cls: "memoria-tag-pill",
+          text: `#${tag}`,
+        });
+        pill.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.filter.tag = tag;
+          this.filter.preset = "all";
+          this.pageLimit = this.getInitialPageLimit();
+          this.renderAll();
+        });
+      }
+    }
+
+    // 与笔记卡一致的「引用 / 更多操作」；悬停或聚焦时显示
+    const actions = row.createDiv({ cls: "memoria-task-actions" });
+    const quoteBtn = actions.createEl("button", {
+      cls: "memoria-icon-btn memoria-task-quote",
+      attr: { "aria-label": t("toolbar.quote") },
+    });
+    setIcon(quoteBtn, "quote");
+    quoteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.quoteTask(task);
+    });
+
+    const menuBtn = actions.createEl("button", {
+      cls: "memoria-icon-btn",
+      attr: { "aria-label": t("toolbar.more") },
+    });
+    setIcon(menuBtn, "more-horizontal");
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.showTaskMenu(e, task);
     });
   }
 
@@ -3528,11 +5315,41 @@ export class MemoriaView extends ItemView {
     return `${prefix}${t("list.totalCount", { n })}`;
   }
 
-  private renderMemoCard(parent: HTMLElement, memo: Memo): void {
+  private renderMemoCard(parent: HTMLElement, memo: Memo, forceNoteCard = false): void {
+    const memoTasks = parseTasks(memo);
+    const isPureTaskMemo = !memo.boardCard && this.isPureTaskMemo(memo);
+    // 同一张 memo 里有多个任务时整卡展示；任务行/日期胶囊由卡片自己渲染。
+    const aggregateTaskMemo = isPureTaskMemo && memoTasks.length > 1;
+    const displayMemo = aggregateTaskMemo
+      ? this.buildAggregatedTaskMemo(memo)
+      : memo;
+
+    // 看板卡片进入统一笔记流：有卡片级时间的卡整卡出现；
+    // 旧任务卡没有卡片级时间时仍走任务行，保持兼容。
+    if (memo.boardCard) {
+      if (memo.boardCard.type === "task" && !memo.boardCard.due && !forceNoteCard) {
+        const tasks = parseTasks(memo);
+        // 单任务卡仍按任务行展示；包含多个任务时整卡展示，不能把同一张卡拆成多条。
+        if (tasks.length === 1) {
+          this.renderTaskRow(parent, tasks[0]);
+          return;
+        }
+      }
+      this.renderBoardNoteCard(parent, memo);
+      return;
+    }
+    // 纯任务 memo 直接复用待办任务卡，避免同一任务在笔记卡/任务卡里出现两种样式。
+    // 待办按卡片聚合时传 forceNoteCard=true；同一张 memo 有多个任务时也必须整卡展示。
+    if (!forceNoteCard && isPureTaskMemo) {
+      if (memoTasks.length === 1) {
+        this.renderTaskRow(parent, memoTasks[0]);
+        return;
+      }
+    }
     // v2.0.0: 如果开了情感色彩，给卡片加 mood class（卡片左边色条由 CSS 处理）
     let moodCls = "";
     if (this.settings.enableMoodColoring) {
-      const mood = detectMood(memo.content);
+      const mood = detectMood(displayMemo.content);
       if (mood !== "neutral") moodCls = " " + moodClass(mood);
     }
     const card = parent.createDiv({
@@ -3591,23 +5408,30 @@ export class MemoriaView extends ItemView {
     });
 
     // 1) 先把所有 #tag 剥离
-    const { text: textNoTags, tags } = this.stripTags(memo.content);
+    const { text: textNoTags, tags } = this.stripTags(displayMemo.content);
     // 2) 再把所有图片引用剥离
     const { text: textForMd, images } = extractImages(
       this.app,
       textNoTags,
       memo.file
     );
+    // 有正文时保留图片在原位置，交给 MarkdownRenderer 内联渲染；
+    // 纯图片笔记仍走下面的九宫格，避免整张卡片只有一张大图。
+    const hasInlineImages = images.length > 0 && textForMd.trim().length > 0;
 
     // v1.3.5: 移除字数徽章 —— 碎片笔记不应鼓励字数统计，且容易让用户有"内容太长"的心理压力。
     //   折叠功能已经提供了"笔记长度"的直观感知。参考 flomo / 微信朋友圈，它们都不显示字数。
 
     // 3) 渲染纯文本部分
-    if (textForMd.trim()) {
-      const body = card.createDiv({ cls: "memoria-card-body" });
+    if (textForMd.trim() || hasInlineImages) {
+      const body = card.createDiv({
+        cls: "memoria-card-body" + (hasInlineImages ? " has-inline-images" : ""),
+      });
+      // 有图片时不能剥掉图片引用，否则图片会被挪到卡片底部，和输入时的顺序不一致。
+      const sourceMd = hasInlineImages ? textNoTags : textForMd;
       // 预处理：给块级语法前后补空行，让 MarkdownRenderer 能正确识别
       // 代码块/表格/callout/标题/分隔线 这些不补空行的话渲染会出错
-      const normalizedMd = normalizeForRender(textForMd);
+      const normalizedMd = normalizeForRender(sourceMd);
       // v1.4.11: HTML 缓存优先 —— 内容没变过的卡片直接复用 HTML 片段，
       //   避免 MarkdownRenderer.render 每次都走完整渲染管线。
       //   cache key 用 normalizedMd（规范化后的 md）而不是原 textForMd，
@@ -3619,6 +5443,7 @@ export class MemoriaView extends ItemView {
       const cached = this.mdCache.get(cacheKey);
       if (cached !== undefined) {
         body.appendChild(cached.cloneNode(true));
+        bindInlineImageZoom(body, images);
         // LRU：命中后重新插入 map 末尾
         this.mdCache.delete(cacheKey);
         this.mdCache.set(cacheKey, cached);
@@ -3642,6 +5467,7 @@ export class MemoriaView extends ItemView {
             const first = this.mdCache.keys().next();
             if (!first.done) this.mdCache.delete(first.value);
           }
+          bindInlineImageZoom(body, images);
         }).catch((err) => {
           console.error("[Memoria] Failed to render markdown:", err);
         });
@@ -3662,9 +5488,15 @@ export class MemoriaView extends ItemView {
       }
     }
 
-    // 4) 渲染图片网格
-    if (images.length) {
+    // 4) 纯图片笔记仍渲染九宫格；图文笔记已在上面的 MarkdownRenderer 里内联显示
+    if (images.length && !hasInlineImages) {
       renderImageGrid(card, images, (idx) => openLightbox(images, idx));
+    }
+
+    if (aggregateTaskMemo) {
+      this.renderAggregatedTaskMeta(card, memoTasks, memo);
+    } else if (memo.due?.date) {
+      this.renderMemoDueChip(card, memo, memoTasks);
     }
 
     // 5) 标签胶囊（过滤保留标签）
@@ -3691,6 +5523,376 @@ export class MemoriaView extends ItemView {
     if (textForMd.trim()) {
       const body = card.querySelector<HTMLElement>(".memoria-card-body");
       if (body) this.applyCollapseIfNeeded(body, card);
+    }
+  }
+
+  /** 看板笔记卡：沿用笔记卡外框，但来源显示为看板，不进入 memo 编辑流程。 */
+  private renderBoardNoteCard(parent: HTMLElement, memo: Memo): void {
+    const meta = memo.boardCard;
+    if (!meta) return;
+    const card = parent.createDiv({ cls: "memoria-card memoria-board-note-card" });
+    const head = card.createDiv({ cls: "memoria-card-head" });
+    const timeWrap = head.createDiv({ cls: "memoria-card-time-wrap" });
+    // 卡片级时间用于分组，但卡片头部仍显示创建时间，避免把到期时间误当成创建时间。
+    let createdText = `${memo.date} ${memo.time}`.trim();
+    if (meta.created) {
+      const created = new Date(meta.created);
+      if (!Number.isNaN(created.getTime())) {
+        createdText = `${fmtDateLocal(created)} ${this.formatClock(created)}`;
+      }
+    }
+    timeWrap.createSpan({
+      cls: "memoria-card-time",
+      text: createdText,
+    });
+
+    const actions = head.createDiv({ cls: "memoria-card-actions" });
+    const quoteBtn = actions.createEl("button", {
+      cls: "memoria-icon-btn memoria-card-quote",
+      attr: { "aria-label": t("toolbar.quote") },
+    });
+    setIcon(quoteBtn, "quote");
+    quoteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.quoteBoardNote(memo);
+    });
+
+    const menuBtn = actions.createEl("button", {
+      cls: "memoria-icon-btn",
+      attr: { "aria-label": t("toolbar.more") },
+    });
+    setIcon(menuBtn, "more-horizontal");
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.showBoardNoteMenu(e, memo);
+    });
+
+    const body = card.createDiv({ cls: "memoria-card-body" });
+    body.createDiv({
+      cls: "memoria-board-note-source",
+      text: `看板 · ${meta.boardName} · ${meta.column}`,
+    });
+    const text = [
+      meta.type === "task"
+        ? `- [${meta.checked ? "x" : " "}] ${meta.raw}`
+        : parseBoardPriority(meta.raw).raw,
+      ...meta.body,
+    ]
+      .filter((line) => line.trim())
+      .join("\n\n")
+      .trim();
+    if (text) {
+      void MarkdownRenderer.render(
+        this.app,
+        text,
+        body,
+        memo.file,
+        this.childComponent
+      ).then(() => {
+        bindInlineImageZoom(body, []);
+        this.bindBoardNoteCheckboxes(body, memo);
+        // 看板笔记卡走单独的渲染路径，也要接入搜索高亮。
+        if (this.currentQuery.includeTerms.length > 0) {
+          this.highlightSearchTerms(body, this.currentQuery.includeTerms);
+        }
+      }).catch((err: unknown) => {
+        console.error("[Memoria] Failed to render board card:", err);
+      });
+    }
+
+    if (meta.due) {
+      const chips = card.createDiv({ cls: "memoria-board-card-chips" });
+      const offset = dueDayOffset(meta.due);
+      const done = cardIsComplete(meta);
+      const chip = chips.createSpan({
+        cls: "memoria-board-chip is-due",
+        text: `📅 ${formatDueDay(meta.due)}${
+          meta.dueTime ? ` ${meta.dueTime}` : ""
+        }`,
+      });
+      if (offset !== null && !done) {
+        if (offset < 0) chip.addClass("is-overdue");
+        else if (offset === 0) chip.addClass("is-today");
+      }
+      const reminder = meta.reminder ?? (meta.dueTime ? "准时" : null);
+      if (reminder) {
+        chips.createSpan({
+          cls: "memoria-board-chip",
+          text: `🔔 ${reminder === "准时" ? "准时" : reminder}`,
+        });
+      }
+      if (meta.repeat) {
+        chips.createSpan({
+          cls: "memoria-board-chip",
+          text: `🔁 ${meta.repeat}`,
+        });
+      }
+    }
+
+    const visibleTags = memo.tags.filter((tag) => !RESERVED_TAGS.has(tag));
+    if (visibleTags.length) {
+      const tagRow = card.createDiv({ cls: "memoria-card-tags" });
+      for (const tag of visibleTags) {
+        const pill = tagRow.createSpan({
+          cls: "memoria-tag-pill",
+          text: `#${tag}`,
+        });
+        pill.addEventListener("click", () => {
+          this.filter.tag = tag;
+          this.filter.preset = "all";
+          this.pageLimit = this.getInitialPageLimit();
+          this.renderAll();
+        });
+      }
+    }
+  }
+
+  /** 主页看板笔记卡正文里的任务复选框：写回看板文件，并按整卡清单状态搬运。 */
+  private bindBoardNoteCheckboxes(body: HTMLElement, memo: Memo): void {
+    const meta = memo.boardCard;
+    if (!meta) return;
+    const boxes = body.querySelectorAll<HTMLInputElement>(
+      'input.task-list-item-checkbox'
+    );
+    if (!boxes.length) return;
+    const tasks = parseTasks(memo);
+    boxes.forEach((box, index) => {
+      const task = tasks[index];
+      if (!task) return;
+      box.addEventListener("click", (e) => e.stopPropagation());
+      box.addEventListener("change", () => {
+        void this.plugin.boards
+          .setCardChecked(meta.boardPath, task.rawText, box.checked)
+          .then(() => this.renderAll())
+          .catch((err: unknown) => {
+            box.checked = !box.checked;
+            new Notice(String((err as Error)?.message ?? err));
+          });
+      });
+    });
+  }
+
+  private quoteBoardNote(memo: Memo): void {
+    const meta = memo.boardCard;
+    if (!meta) return;
+    if (this.editingMemo) this.exitEditMode();
+    const raw = [meta.raw, ...meta.body].join("\n").trim();
+    const quoted = raw
+      .split("\n")
+      .map((line) => (line.trim() === "" ? ">" : `> ${line}`))
+      .join("\n");
+    const block = `> [!quote] 看板 · ${meta.boardName}\n${quoted}\n\n`;
+    if (this.inputEl.value.trim()) {
+      const trimmed = this.inputEl.value.replace(/\s+$/, "");
+      setTextareaValue(this.inputEl, trimmed + "\n\n" + block);
+    } else {
+      setTextareaValue(this.inputEl, block);
+    }
+    this.inputEl.focus();
+    const pos = this.inputEl.value.length;
+    this.inputEl.setSelectionRange(pos, pos);
+    this.autoResizeInput();
+    this.syncInputCardContentState();
+    new Notice(t("notice.quoted"));
+  }
+
+  private showBoardNoteMenu(evt: MouseEvent, memo: Memo): void {
+    const meta = memo.boardCard;
+    if (!meta) return;
+    showCardMenu(evt, {
+      state: [
+        {
+          title: memo.isPinned ? t("card.unpin") : t("card.pin"),
+          icon: memo.isPinned ? "pin-off" : "pin",
+          onClick: async () => {
+            try {
+              await this.toggleBoardNoteTag(meta, PIN_TAG, !memo.isPinned);
+              new Notice(
+                memo.isPinned ? t("notice.unpinned") : t("notice.pinned")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+        {
+          title: memo.isStarred ? t("card.unstar") : t("card.star"),
+          icon: memo.isStarred ? "star-off" : "star",
+          onClick: async () => {
+            try {
+              await this.toggleBoardNoteTag(meta, STAR_TAG, !memo.isStarred);
+              new Notice(
+                memo.isStarred ? t("notice.unstarred") : t("notice.starred")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+      ],
+      content: [
+        {
+          title: t("card.edit"),
+          icon: "pencil",
+          onClick: () => void this.editBoardNoteCard(meta),
+        },
+        {
+          title: t("board.open"),
+          icon: "square-kanban",
+          onClick: () => void this.plugin.activateBoardView(meta.boardPath),
+        },
+        {
+          title: t("card.openSource"),
+          icon: "file-text",
+          onClick: () => this.openBoardSource(meta.boardPath),
+        },
+        {
+          title: t("card.copySource"),
+          icon: "copy",
+          onClick: async () => {
+            await navigator.clipboard.writeText(
+              [meta.raw, ...meta.body].join("\n").trim()
+            );
+            new Notice(t("notice.copied"));
+          },
+        },
+        {
+          title: t("card.exportImage"),
+          icon: "image-down",
+          onClick: async () => {
+            try {
+              await this.exportMemoAsPng(memo);
+            } catch (error) {
+              console.error("[Memoria] 导出看板卡片图片失败:", error);
+              new Notice(
+                t("notice.exportFailed", { msg: (error as Error).message })
+              );
+            }
+          },
+        },
+      ],
+      destructive: [
+        ...(meta.archived
+          ? []
+          : [
+              {
+                title: t("board.archiveCard"),
+                icon: "archive",
+                onClick: async () => {
+                  try {
+                    const board = await this.getBoardForAction(meta.boardPath);
+                    const card = this.findBoardCardForMeta(board, meta);
+                    if (!card) throw new Error(t("error.fileChanged"));
+                    await this.plugin.boards.archiveCardByRef(
+                      meta.boardPath,
+                      meta.column,
+                      card
+                    );
+                    new Notice(t("board.archived"));
+                    this.renderAll();
+                  } catch (error) {
+                    this.reportMemoActionError(error);
+                  }
+                },
+              },
+            ]),
+        {
+          title: t("board.deleteCard"),
+          icon: "trash-2",
+          onClick: () => void this.deleteBoardNoteCard(memo),
+        },
+      ],
+    });
+  }
+
+  private openBoardSource(path: string): void {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) {
+      void this.app.workspace.getLeaf(false).openFile(file);
+    }
+  }
+
+  /** 看板卡片的置顶 / 收藏直接写回卡片 raw；归档卡也能改。 */
+  private async toggleBoardNoteTag(
+    meta: NonNullable<Memo["boardCard"]>,
+    tag: string,
+    add: boolean
+  ): Promise<void> {
+    const board = await this.getBoardForAction(meta.boardPath);
+    const card = this.findBoardCardForMeta(board, meta);
+    if (!card) throw new Error(t("error.fileChanged"));
+    await this.plugin.boards.updateCardByRef(
+      meta.boardPath,
+      meta.archived ? "归档" : meta.column,
+      card,
+      { raw: this.withReservedTag(meta.raw, tag, add) }
+    );
+    this.renderAll();
+  }
+
+  /** 主页里的看板来源卡片：直接打开对应的看板卡片编辑器。 */
+  private async editBoardNoteCard(
+    meta: NonNullable<Memo["boardCard"]>
+  ): Promise<void> {
+    try {
+      const board = await this.getBoardForAction(meta.boardPath);
+      const card = this.findBoardCardForMeta(board, meta);
+      if (!card) throw new Error(t("error.fileChanged"));
+      openBoardCardEditor(
+        this.app,
+        this.plugin.boards,
+        this.store,
+        board,
+        meta.archived ? "归档" : meta.column,
+        card,
+        () => this.renderAll()
+      );
+    } catch (error) {
+      this.reportMemoActionError(error);
+    }
+  }
+
+  private findBoardCardForMeta(
+    board: Board,
+    meta: NonNullable<Memo["boardCard"]>
+  ): BoardCard | undefined {
+    const cards = meta.archived
+      ? board.archive
+      : board.columns.find((column) => column.name === meta.column)?.cards;
+    if (!cards?.length) return undefined;
+    const body = meta.body.join("\n");
+    return (
+      cards.find(
+        (card) =>
+          card.type === meta.type &&
+          card.raw === meta.raw &&
+          card.body.join("\n") === body
+      ) ?? cards.find((card) => card.type === meta.type && card.raw === meta.raw)
+    );
+  }
+
+  private async deleteBoardNoteCard(memo: Memo): Promise<void> {
+    const meta = memo.boardCard;
+    if (!meta) return;
+    const ok = await this.confirmAsync(t("board.confirmDeleteCard"));
+    if (!ok) return;
+    try {
+      const board = await this.getBoardForAction(meta.boardPath);
+      const card = this.findBoardCardForMeta(board, meta);
+      if (!card) throw new Error(t("error.fileChanged"));
+      if (meta.archived) {
+        await this.plugin.boards.deleteArchiveCardByRef(meta.boardPath, card);
+      } else {
+        await this.plugin.boards.deleteCardByRef(
+          meta.boardPath,
+          meta.column,
+          card
+        );
+      }
+      new Notice(t("notice.deleted"));
+      this.renderAll();
+    } catch (error) {
+      this.reportMemoActionError(error);
     }
   }
 
@@ -3931,6 +6133,9 @@ export class MemoriaView extends ItemView {
   private applyCollapseIfNeeded(body: HTMLElement, card: HTMLElement): void {
     const lineLimit = this.settings.collapseLineLimit || 0;
     if (lineLimit <= 0) return;
+    // 图文笔记的图片本身就会超过行高阈值，不能按纯文本行数自动折叠，
+    // 否则刚发送的图文记录会被裁掉半张图。
+    if (body.hasClass("has-inline-images")) return;
 
     // 等两帧让 markdown / 代码块 / 表格 都 layout 完
     window.requestAnimationFrame(() => {
@@ -4024,99 +6229,100 @@ export class MemoriaView extends ItemView {
   }
 
   private showMemoMenu(evt: MouseEvent, memo: Memo): void {
-    const menu = new Menu();
-    menu.addItem((item) =>
-      item
-        .setTitle(memo.isPinned ? t("card.unpin") : t("card.pin"))
-        .setIcon(memo.isPinned ? "pin-off" : "pin")
-        .onClick(async () => {
-          try {
-            await this.store.togglePinned(memo);
-            new Notice(memo.isPinned ? t("notice.unpinned") : t("notice.pinned"));
-          } catch (error) {
-            this.reportMemoActionError(error);
-          }
-        })
-    );
-    menu.addItem((item) =>
-      item
-        .setTitle(memo.isStarred ? t("card.unstar") : t("card.star"))
-        .setIcon(memo.isStarred ? "star-off" : "star")
-        .onClick(async () => {
-          try {
-            await this.store.toggleStarred(memo);
-            new Notice(
-              memo.isStarred ? t("notice.unstarred") : t("notice.starred")
-            );
-          } catch (error) {
-            this.reportMemoActionError(error);
-          }
-        })
-    );
-    menu.addSeparator();
-    menu.addItem((item) =>
-      item
-        .setTitle(t("card.edit"))
-        .setIcon("pencil")
-        .onClick(() => this.enterEditMode(memo))
-    );
-    // v1.2.1: 菜单里的"引用"已删除 —— 卡片右上角已有常驻"引用"按钮，避免重复
-    menu.addItem((item) =>
-      item
-        .setTitle(t("card.openSource"))
-        .setIcon("file-text")
-        .onClick(() => this.openInFile(memo))
-    );
-    menu.addItem((item) =>
-      item
-        .setTitle(t("card.copySource"))
-        .setIcon("copy")
-        .onClick(async () => {
-          await navigator.clipboard.writeText(memo.content);
-          new Notice(t("notice.copied"));
-        })
-    );
-    // v1.1.19: 保存为图片（轻量版 —— SVG foreignObject + canvas，零依赖 ~3KB）
-    menu.addItem((item) =>
-      item
-        .setTitle(t("card.exportImage"))
-        .setIcon("image-down")
-        .onClick(async () => {
-          try {
-            await this.exportMemoAsPng(memo);
-          } catch (err) {
-            console.error("[Memoria] 导出图片失败:", err);
-            new Notice(t("notice.exportFailed", { msg: (err as Error).message }));
-          }
-        })
-    );
-    menu.addSeparator();
-    menu.addItem((item) =>
-      item
-        .setTitle(t("card.delete"))
-        .setIcon("trash")
-        .onClick(async () => {
-          // 使用自定义确认浮层（替代浏览器原生 confirm()）
-          // 原因：原生 confirm() 是 modal blocking 弹窗，关闭后会把焦点还给
-          //       activeDocument.body，导致输入框 textarea 需要再点击一次才能获得光标。
-          const ok = await this.confirmAsync(t("notice.confirmDelete"));
-          if (!ok) return;
-          try {
-            await this.store.deleteMemo(memo);
-            // v1.1.9: 回收站提示（只在开启时）
-            new Notice(
-              this.settings.useTrash
-                ? t("notice.deletedTrash")
-                : t("notice.deleted")
-            );
-            // 保险：让 textarea 失焦再聚焦，避免 DOM 重建导致的焦点丢失
-            this.restoreInputFocus();
-          } catch (error) {
-            this.reportMemoActionError(error);
-          }
-        })
-    );
-    menu.showAtMouseEvent(evt);
+    showCardMenu(evt, {
+      state: [
+        {
+          title: memo.isPinned ? t("card.unpin") : t("card.pin"),
+          icon: memo.isPinned ? "pin-off" : "pin",
+          onClick: async () => {
+            try {
+              await this.store.togglePinned(memo);
+              new Notice(
+                memo.isPinned ? t("notice.unpinned") : t("notice.pinned")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+        {
+          title: memo.isStarred ? t("card.unstar") : t("card.star"),
+          icon: memo.isStarred ? "star-off" : "star",
+          onClick: async () => {
+            try {
+              await this.store.toggleStarred(memo);
+              new Notice(
+                memo.isStarred ? t("notice.unstarred") : t("notice.starred")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+      ],
+      content: [
+        {
+          title: t("card.edit"),
+          icon: "pencil",
+          onClick: () => this.enterEditMode(memo),
+        },
+        // v1.2.1: 菜单里的"引用"已删除 —— 卡片右上角已有常驻"引用"按钮，避免重复
+        {
+          title: t("card.openSource"),
+          icon: "file-text",
+          onClick: () => this.openInFile(memo),
+        },
+        {
+          title: t("card.copySource"),
+          icon: "copy",
+          onClick: async () => {
+            await navigator.clipboard.writeText(memo.content);
+            new Notice(t("notice.copied"));
+          },
+        },
+        // v1.1.19: 保存为图片（轻量版 —— SVG foreignObject + canvas，零依赖 ~3KB）
+        {
+          title: t("card.exportImage"),
+          icon: "image-down",
+          onClick: async () => {
+            try {
+              await this.exportMemoAsPng(memo);
+            } catch (err) {
+              console.error("[Memoria] 导出图片失败:", err);
+              new Notice(
+                t("notice.exportFailed", { msg: (err as Error).message })
+              );
+            }
+          },
+        },
+      ],
+      destructive: [
+        {
+          title: t("card.delete"),
+          icon: "trash",
+          onClick: async () => {
+            // 使用自定义确认浮层（替代浏览器原生 confirm()）
+            // 原因：原生 confirm() 是 modal blocking 弹窗，关闭后会把焦点还给
+            //       activeDocument.body，导致输入框 textarea 需要再点击一次才能获得光标。
+            const ok = await this.confirmAsync(t("notice.confirmDelete"));
+            if (!ok) return;
+            try {
+              await this.store.deleteMemo(memo);
+              // v1.1.9: 回收站提示（只在开启时）
+              new Notice(
+                this.settings.useTrash
+                  ? t("notice.deletedTrash")
+                  : t("notice.deleted")
+              );
+              // 保险：让 textarea 失焦再聚焦，避免 DOM 重建导致的焦点丢失
+              this.restoreInputFocus();
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+      ],
+    });
   }
 
   /**
@@ -4273,6 +6479,328 @@ export class MemoriaView extends ItemView {
     // v2.0.17: 引用一定使输入框有内容 → 保持展开态
     this.syncInputCardContentState();
     new Notice(t("notice.quoted"));
+  }
+
+  /** 引用单个任务（而不是整条来源笔记） */
+  private quoteTask(task: ParsedTask): void {
+    if (this.editingMemo) this.exitEditMode();
+    const fromBoard = this.plugin.boards.isBoardPath(task.memo.file);
+    const boardName = task.memo.boardCard?.boardName ?? task.memo.date;
+    const label = fromBoard
+      ? `看板 · ${boardName}`
+      : `${task.memo.date} ${task.memo.time}`;
+    const raw = stripMemoTags(
+      (task.rawText || task.text).trim(),
+      RESERVED_TAGS
+    ).text.trim();
+    const quoted = raw
+      .split("\n")
+      .map((line) => (line.trim() === "" ? ">" : `> ${line}`))
+      .join("\n");
+    const block = `> [!quote] ${label}\n${quoted}\n\n`;
+    if (this.inputEl.value.trim()) {
+      const trimmed = this.inputEl.value.replace(/\s+$/, "");
+      setTextareaValue(this.inputEl, trimmed + "\n\n" + block);
+    } else {
+      setTextareaValue(this.inputEl, block);
+    }
+    this.inputEl.focus();
+    const pos = this.inputEl.value.length;
+    this.inputEl.setSelectionRange(pos, pos);
+    this.autoResizeInput();
+    this.syncInputCardContentState();
+    new Notice(t("notice.quoted"));
+  }
+
+  private openTaskSource(task: ParsedTask): void {
+    if (this.plugin.boards.isBoardPath(task.memo.file)) {
+      void this.plugin.activateBoardView(task.memo.file);
+      return;
+    }
+    void this.openInFile(task.memo);
+  }
+
+  private showTaskMenu(evt: MouseEvent, task: ParsedTask): void {
+    showCardMenu(evt, {
+      state: [
+        {
+          title: task.isPinned ? t("card.unpin") : t("card.pin"),
+          icon: task.isPinned ? "pin-off" : "pin",
+          onClick: async () => {
+            try {
+              await this.toggleTaskReservedTag(task, PIN_TAG);
+              new Notice(
+                task.isPinned ? t("notice.unpinned") : t("notice.pinned")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+        {
+          title: task.isStarred ? t("card.unstar") : t("card.star"),
+          icon: task.isStarred ? "star-off" : "star",
+          onClick: async () => {
+            try {
+              await this.toggleTaskReservedTag(task, STAR_TAG);
+              new Notice(
+                task.isStarred ? t("notice.unstarred") : t("notice.starred")
+              );
+            } catch (error) {
+              this.reportMemoActionError(error);
+            }
+          },
+        },
+      ],
+      content: [
+        {
+          title: t("card.edit"),
+          icon: "pencil",
+          onClick: () => this.openTaskEditor(task),
+        },
+        {
+          title: t("card.openSource"),
+          icon: "file-text",
+          onClick: () => this.openTaskSource(task),
+        },
+        {
+          title: t("card.copySource"),
+          icon: "copy",
+          onClick: async () => {
+            await navigator.clipboard.writeText(this.taskSourceText(task));
+            new Notice(t("notice.copied"));
+          },
+        },
+        {
+          title: t("card.exportImage"),
+          icon: "image-down",
+          onClick: async () => {
+            try {
+              await this.exportMemoAsPng(this.taskAsMemo(task));
+            } catch (error) {
+              console.error("[Memoria] 导出任务图片失败:", error);
+              new Notice(
+                t("notice.exportFailed", { msg: (error as Error).message })
+              );
+            }
+          },
+        },
+      ],
+      destructive: [
+        {
+          title: t("card.delete"),
+          icon: "trash",
+          onClick: () => void this.deleteTaskCard(task),
+        },
+      ],
+    });
+  }
+
+  /** 任务卡与笔记卡共用：置顶 / 收藏，只改当前任务行。 */
+  private async toggleTaskReservedTag(
+    task: ParsedTask,
+    tag: string
+  ): Promise<void> {
+    const isPinnedTag = tag === PIN_TAG;
+    const add = isPinnedTag ? !task.isPinned : !task.isStarred;
+    const next = this.withReservedTag(task.rawText, tag, add);
+    if (!this.plugin.boards.isBoardPath(task.memo.file)) {
+      await this.store.updateTask(
+        task.memo,
+        task.rawText,
+        next,
+        task.body,
+        task.checked
+      );
+      this.renderList();
+      return;
+    }
+    const meta = task.memo.boardCard;
+    if (!meta) throw new Error(t("error.originNotFound"));
+    const board = await this.getBoardForAction(meta.boardPath);
+    const col = board.columns.find((c) => c.name === meta.column);
+    const card = col?.cards.find(
+      (c) => c.type === "task" && c.raw === task.rawText
+    );
+    if (!card) throw new Error(t("error.fileChanged"));
+    await this.plugin.boards.updateCardByRef(
+      meta.boardPath,
+      meta.column,
+      card,
+      { raw: next }
+    );
+    this.renderList();
+  }
+
+  private withReservedTag(raw: string, tag: string, add: boolean): string {
+    const without = raw
+      .replace(new RegExp(`(^|\\s)#${tag}(?=\\s|$)`, "g"), " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    if (!add) return without;
+    return `${without} #${tag}`;
+  }
+
+  private taskSourceText(task: ParsedTask): string {
+    return [task.rawText, ...task.body].join("\n").trim();
+  }
+
+  private taskAsMemo(task: ParsedTask): Memo {
+    const body = task.body.length
+      ? "\n" + task.body.map((line) => `  ${line}`).join("\n")
+      : "";
+    const content = `- [${task.checked ? "x" : " "}] ${task.rawText}${body}`;
+    return {
+      ...task.memo,
+      content,
+      tags: extractTags(content),
+      hasImage: /!\[[^\]]*\]\([^)]+\)/.test(content),
+      hasLink: /https?:\/\/|\[\[[^\]]+\]\]/.test(content),
+    };
+  }
+
+  private async getBoardForAction(path: string): Promise<Board> {
+    const cached = this.plugin.boards.getCached().find((b) => b.path === path);
+    if (cached) return cached;
+    const board = await this.plugin.boards.getBoard(path);
+    if (!board) throw new Error(t("board.notFound"));
+    return board;
+  }
+
+  private async deleteTaskCard(task: ParsedTask): Promise<void> {
+    const ok = await this.confirmAsync(t("notice.confirmDeleteTask"));
+    if (!ok) return;
+    try {
+      if (this.plugin.boards.isBoardPath(task.memo.file)) {
+        const meta = task.memo.boardCard;
+        if (!meta) throw new Error(t("error.originNotFound"));
+        const board = await this.getBoardForAction(meta.boardPath);
+        const col = board.columns.find((c) => c.name === meta.column);
+        const card = col?.cards.find(
+          (c) => c.type === "task" && c.raw === task.rawText
+        );
+        if (!card) throw new Error(t("error.fileChanged"));
+        await this.plugin.boards.deleteCardByRef(
+          meta.boardPath,
+          meta.column,
+          card
+        );
+      } else {
+        await this.store.deleteTask(task.memo, task.rawText);
+      }
+      new Notice(t("notice.deleted"));
+      this.renderList();
+    } catch (error) {
+      this.reportMemoActionError(error);
+    }
+  }
+
+  /** 任务标题编辑：只改当前任务行，保留勾选状态、正文和到期标记。 */
+  private openTaskEditor(task: ParsedTask): void {
+    const backdrop = activeDocument.body.createDiv({
+      cls: "memoria-modal-backdrop",
+    });
+    const box = backdrop.createDiv({ cls: "memoria-modal memoria-task-editor" });
+    box.createDiv({ cls: "memoria-modal-title", text: t("task.editTitle") });
+    const input = box.createEl("textarea", {
+      cls: "memoria-modal-textarea memoria-task-edit-input",
+    });
+    input.value = task.rawText;
+    input.setAttr("spellcheck", "false");
+    box.createDiv({
+      cls: "memoria-task-edit-hint",
+      text: t("task.editHint"),
+    });
+
+    const btns = box.createDiv({ cls: "memoria-modal-btns" });
+    const cancel = btns.createEl("button", { text: t("input.cancel") });
+    const save = btns.createEl("button", {
+      text: t("input.save"),
+      cls: "mod-cta",
+    });
+
+    let settled = false;
+    let saving = false;
+    const cleanup = () => {
+      backdrop.remove();
+      activeDocument.removeEventListener("keydown", onKey, true);
+    };
+    const close = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        void submit();
+      }
+    };
+    this.register(() => close());
+
+    const submit = async () => {
+      if (saving) return;
+      const next = input.value.trim();
+      if (!next) {
+        new Notice(t("task.emptyTitle"));
+        input.focus();
+        return;
+      }
+      if (next === task.rawText.trim()) {
+        close();
+        return;
+      }
+      saving = true;
+      save.disabled = true;
+      try {
+        if (this.plugin.boards.isBoardPath(task.memo.file)) {
+          const meta = task.memo.boardCard;
+          if (!meta) throw new Error(t("error.originNotFound"));
+          const board = await this.getBoardForAction(meta.boardPath);
+          const col = board.columns.find((c) => c.name === meta.column);
+          const card = col?.cards.find(
+            (c) => c.type === "task" && c.raw === task.rawText
+          );
+          if (!card) throw new Error(t("error.fileChanged"));
+          await this.plugin.boards.updateCardByRef(
+            meta.boardPath,
+            meta.column,
+            card,
+            { raw: next }
+          );
+        } else {
+          await this.store.updateTask(
+            task.memo,
+            task.rawText,
+            next,
+            task.body,
+            task.checked
+          );
+        }
+        close();
+        new Notice(t("notice.taskSaved"));
+        this.renderList();
+      } catch (error) {
+        this.reportMemoActionError(error);
+        save.disabled = false;
+        saving = false;
+      }
+    };
+
+    cancel.addEventListener("click", close);
+    save.addEventListener("click", () => void submit());
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) close();
+    });
+    activeDocument.addEventListener("keydown", onKey, true);
+    window.setTimeout(() => {
+      input.focus();
+      const len = input.value.length;
+      input.setSelectionRange(len, len);
+    }, 20);
   }
 
   /**

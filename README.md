@@ -17,6 +17,10 @@
 
 ---
 
+> **Personal fork / 二创说明**  
+> This repository is maintained by [zuojinxin](https://github.com/zuojinxin) for personal UI and workflow customizations. It is **not** published to the Obsidian Community plugin directory.  
+> 本仓库是 [zuojinxin](https://github.com/zuojinxin) 维护的二创版本，**不发布到 Obsidian 插件市场**。上游项目：[i-iooi-i/obsidian-memoria](https://github.com/i-iooi-i/obsidian-memoria)。
+
 ## English
 
 Memoria is a lightweight memo plugin for Obsidian. It gives you a quick-capture input box, a waterfall-style timeline, tag search, image paste and drag support, task checkbox writeback, pinning, starring, statistics, and a year panorama view.

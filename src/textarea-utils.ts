@@ -52,16 +52,38 @@
  *    - execCommand('insertText') 虽然 deprecated 但**确实进 undo stack**（走"模拟键盘输入"路径）
  *  所以优先级颠倒过来：execCommand 第一，setRangeText 第二。
  */
+export interface TextEditorLike {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
+  focus(): void;
+  blur(): void;
+  setSelectionRange(start: number, end: number): void;
+  addEventListener(type: string, handler: any, options?: any): void;
+  removeEventListener(type: string, handler: any, options?: any): void;
+  getBoundingClientRect(): DOMRect;
+  /** 实时 Markdown 编辑器（LiveMarkdownInput）提供的文本替换入口。 */
+  replaceRange?(start: number, end: number, text: string): void;
+}
+
 export function replaceTextareaRange(
-  el: HTMLTextAreaElement | HTMLInputElement,
+  el: HTMLTextAreaElement | HTMLInputElement | TextEditorLike,
   start: number,
   end: number,
   newText: string
 ): void {
+  // 实时 Markdown 编辑器：交给 CodeMirror 事务，天然保留 undo。
+  const live = el as TextEditorLike;
+  if (typeof live.replaceRange === "function") {
+    live.focus();
+    live.replaceRange(start, end, newText);
+    return;
+  }
+  const native = el as HTMLTextAreaElement | HTMLInputElement;
   // 优先：execCommand('insertText') —— 实测在 Obsidian/Electron 里能保 undo
   try {
-    el.focus();
-    el.setSelectionRange(start, end);
+    native.focus();
+    native.setSelectionRange(start, end);
     if (activeDocument.execCommand("insertText", false, newText)) {
       // execCommand 会触发 input 事件，无需手动派发
       return;
@@ -70,25 +92,25 @@ export function replaceTextareaRange(
     /* 降级 */
   }
   // Fallback: setRangeText（标准但 undo 不可靠）
-  if (typeof el.setRangeText === "function") {
+  if (typeof native.setRangeText === "function") {
     try {
-      el.focus();
-      el.setRangeText(newText, start, end, "end");
-      el.dispatchEvent(new Event("input", { bubbles: true }));
+      native.focus();
+      native.setRangeText(newText, start, end, "end");
+      native.dispatchEvent(new Event("input", { bubbles: true }));
       return;
     } catch {
       /* 继续降级 */
     }
   }
   // 最后退路（会清 undo）
-  el.value = el.value.slice(0, start) + newText + el.value.slice(end);
-  el.selectionStart = el.selectionEnd = start + newText.length;
-  el.dispatchEvent(new Event("input", { bubbles: true }));
+  native.value = native.value.slice(0, start) + newText + native.value.slice(end);
+  native.selectionStart = native.selectionEnd = start + newText.length;
+  native.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 /** 全量替换 textarea 内容（保留 undo） */
 export function setTextareaValue(
-  el: HTMLTextAreaElement | HTMLInputElement,
+  el: HTMLTextAreaElement | HTMLInputElement | TextEditorLike,
   newText: string
 ): void {
   replaceTextareaRange(el, 0, el.value.length, newText);
@@ -104,7 +126,7 @@ export class WrapHandler {
   /**
    * @returns true = 已处理，调用方应 preventDefault；false = 正常输入
    */
-  handleKey(e: KeyboardEvent, el: HTMLTextAreaElement): boolean {
+  handleKey(e: KeyboardEvent, el: TextEditorLike): boolean {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     // IME composing 不拦截
     if (e.isComposing || (e as KeyboardEvent & { keyCode?: number }).keyCode === 229) {

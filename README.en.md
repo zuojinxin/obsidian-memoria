@@ -17,6 +17,10 @@
 
 ---
 
+> **Personal fork**  
+> This repository is maintained by [zuojinxin](https://github.com/zuojinxin) for personal UI and workflow customizations. It is **not** published to the Obsidian Community plugin directory.  
+> Upstream: [i-iooi-i/obsidian-memoria](https://github.com/i-iooi-i/obsidian-memoria).
+
 ## 📸 What it looks like
 
 **Main view** (waterfall feed + heatmap sidebar + pinned memos)
