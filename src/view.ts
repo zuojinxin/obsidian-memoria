@@ -65,7 +65,7 @@ import {
   WrapHandler,
 } from "./textarea-utils";
 import { LiveMarkdownInput } from "./live-editor";
-import { TagPickerModal, TagOption } from "./tag-picker";
+import { openTagPicker as openTagPickerPopover, TagOption } from "./tag-picker";
 
 interface Filter {
   tag: string | null;
@@ -881,7 +881,7 @@ export class MemoriaView extends ItemView {
       attr: { "aria-label": t("toolbar.pickTag"), title: t("toolbar.pickTag") },
     });
     setIcon(addTagBtn, "tags");
-    addTagBtn.addEventListener("click", () => this.openTagPicker());
+    addTagBtn.addEventListener("click", () => this.openTagPicker(addTagBtn));
 
     const addImageBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
@@ -1017,16 +1017,18 @@ export class MemoriaView extends ItemView {
   }
 
   /** 工具栏「选择标签」：搜索全部标签并直接插入，解决标签多到记不住的问题。 */
-  private openTagPicker(): void {
+  private openTagPicker(anchor: HTMLElement): void {
     const tags = this.collectTagOptions();
     if (!tags.length) {
       // 还没有任何标签时退回输入 #，用户可以直接创建第一个标签
       this.insertAtCursor("#");
       return;
     }
-    new TagPickerModal(this.app, tags, (tag) => {
-      this.insertAtCursor(`#${tag} `);
-    }).open();
+    openTagPickerPopover({
+      anchor,
+      options: tags,
+      onChoose: (tag) => this.insertAtCursor(`#${tag} `),
+    });
   }
 
   private collectTagOptions(): TagOption[] {

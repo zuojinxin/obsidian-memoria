@@ -1,5 +1,6 @@
-import { App, SuggestModal } from "obsidian";
+import { setIcon } from "obsidian";
 import { t } from "./i18n";
+import { openPopover, PopoverApi } from "./popover";
 
 export interface TagOption {
   tag: string;
@@ -14,6 +15,12 @@ const MAX_RESULTS = 80;
 
 function normalizeQuery(query: string): string {
   return query.trim().replace(/^#+/, "").toLowerCase();
+}
+
+function cleanNewTag(query: string): string {
+  const tag = query.trim().replace(/^#+/, "");
+  // Obsidian 标签不能包含空白，避免把一句搜索词插成非法标签
+  return tag && !/\s/.test(tag) ? tag : "";
 }
 
 function scoreTag(tag: string, query: string): number {
@@ -32,80 +39,168 @@ function scoreTag(tag: string, query: string): number {
   return -1;
 }
 
-export class TagPickerModal extends SuggestModal<TagOption> {
-  constructor(
-    app: App,
-    private readonly options: TagOption[],
-    private readonly onChoose: (tag: string) => void
-  ) {
-    super(app);
-    this.setPlaceholder(
-      options.length
-        ? t("tagPicker.placeholder", { count: options.length })
-        : t("tagPicker.placeholderEmpty")
-    );
-    this.setInstructions([
-      { command: "↑↓", purpose: t("tagPicker.choose") },
-      { command: "↵", purpose: t("tagPicker.insert") },
-      { command: "esc", purpose: t("tagPicker.close") },
-    ]);
-  }
+export function openTagPicker(opts: {
+  anchor: HTMLElement;
+  options: TagOption[];
+  onChoose: (tag: string) => void;
+}): void {
+  const base = [...opts.options].sort(
+    (a, b) =>
+      b.lastUsed - a.lastUsed ||
+      b.count - a.count ||
+      a.tag.localeCompare(b.tag)
+  );
+  const total = base.length;
 
-  onOpen(): void {
-    super.onOpen();
-    this.modalEl.addClass("memoria-tag-picker-modal");
-  }
+  let popover: PopoverApi | null = null;
 
-  getSuggestions(query: string): TagOption[] {
-    const q = normalizeQuery(query);
-    if (!q) {
-      return [...this.options]
-        .sort(
-          (a, b) =>
-            b.lastUsed - a.lastUsed ||
-            b.count - a.count ||
-            a.tag.localeCompare(b.tag)
-        )
-        .slice(0, MAX_RESULTS);
-    }
+  openPopover({
+    anchor: opts.anchor,
+    cls: "memoria-dp memoria-tag-popover",
+    width: 304,
+    gap: 6,
+    build: (pop, handle) => {
+      popover = handle;
 
-    const ranked = this.options
-      .map((option) => ({ option, score: scoreTag(option.tag, q) }))
-      .filter((entry) => entry.score >= 0)
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          b.option.lastUsed - a.option.lastUsed ||
-          b.option.count - a.option.count ||
-          a.option.tag.localeCompare(b.option.tag)
-      )
-      .map((entry) => entry.option)
-      .slice(0, MAX_RESULTS);
-
-    if (!this.options.some((option) => option.tag.toLowerCase() === q)) {
-      ranked.unshift({
-        tag: query.trim().replace(/^#+/, ""),
-        count: 0,
-        lastUsed: 0,
-        isNew: true,
+      const head = pop.createDiv({ cls: "memoria-tag-picker-head" });
+      const searchIcon = head.createSpan({
+        cls: "memoria-tag-picker-search-icon",
       });
-    }
-    return ranked;
-  }
+      setIcon(searchIcon, "search");
+      const input = head.createEl("input", {
+        cls: "memoria-tag-picker-input",
+        type: "text",
+        attr: {
+          autocapitalize: "off",
+          spellcheck: "false",
+          placeholder: total
+            ? t("tagPicker.placeholder", { count: total })
+            : t("tagPicker.placeholderEmpty"),
+          "aria-label": t("toolbar.pickTag"),
+        },
+      });
 
-  renderSuggestion(item: TagOption, el: HTMLElement): void {
-    el.addClass("memoria-tag-picker-item");
-    if (item.isNew) el.addClass("is-new");
+      const listEl = pop.createDiv({ cls: "memoria-tag-picker-list" });
+      const foot = pop.createDiv({ cls: "memoria-tag-picker-foot" });
+      foot.createSpan({
+        cls: "memoria-tag-picker-hint",
+        text: `↑↓ ${t("tagPicker.choose")} · ↵ ${t("tagPicker.insert")}`,
+      });
+      foot.createSpan({
+        cls: "memoria-tag-picker-hint",
+        text: `esc ${t("tagPicker.close")}`,
+      });
 
-    el.createSpan({ cls: "memoria-tag-picker-hash", text: "#" });
-    el.createSpan({ cls: "memoria-tag-picker-name", text: item.tag });
+      let current: TagOption[] = [];
+      let active = 0;
+      let rows: HTMLElement[] = [];
 
-    const meta = el.createSpan({ cls: "memoria-tag-picker-meta" });
-    meta.setText(item.isNew ? t("tagPicker.new") : String(item.count));
-  }
+      const choose = (option: TagOption | undefined) => {
+        if (!option?.tag) return;
+        popover?.close();
+        opts.onChoose(option.tag);
+      };
 
-  onChooseSuggestion(item: TagOption): void {
-    if (!item.tag) return;
-    this.onChoose(item.tag);
-  }
+      const getMatches = (raw: string): TagOption[] => {
+        const query = normalizeQuery(raw);
+        if (!query) return base.slice(0, MAX_RESULTS);
+
+        const ranked = base
+          .map((option) => ({ option, score: scoreTag(option.tag, query) }))
+          .filter((entry) => entry.score >= 0)
+          .sort(
+            (a, b) =>
+              b.score - a.score ||
+              b.option.lastUsed - a.option.lastUsed ||
+              b.option.count - a.option.count ||
+              a.option.tag.localeCompare(b.option.tag)
+          )
+          .map((entry) => entry.option)
+          .slice(0, MAX_RESULTS);
+
+        const newTag = cleanNewTag(raw);
+        if (
+          ranked.length === 0 &&
+          newTag &&
+          !base.some((option) => option.tag.toLowerCase() === newTag.toLowerCase())
+        ) {
+          ranked.unshift({
+            tag: newTag,
+            count: 0,
+            lastUsed: 0,
+            isNew: true,
+          });
+        }
+        return ranked;
+      };
+
+      const syncActive = () => {
+        rows.forEach((row, index) => {
+          row.toggleClass("is-active", index === active);
+        });
+        rows[active]?.scrollIntoView({ block: "nearest" });
+      };
+
+      const render = () => {
+        current = getMatches(input.value);
+        active = Math.min(active, Math.max(0, current.length - 1));
+        listEl.empty();
+        rows = [];
+
+        if (!current.length) {
+          listEl.createDiv({
+            cls: "memoria-tag-picker-empty",
+            text: t("tagPicker.noMatch"),
+          });
+          return;
+        }
+
+        current.forEach((option, index) => {
+          const row = listEl.createEl("button", {
+            cls: "memoria-tag-picker-row",
+            attr: { type: "button", title: option.isNew ? option.tag : `#${option.tag}` },
+          });
+          if (option.isNew) row.addClass("is-new");
+          row.createSpan({ cls: "memoria-tag-picker-hash", text: "#" });
+          row.createSpan({ cls: "memoria-tag-picker-name", text: option.tag });
+          row.createSpan({
+            cls: "memoria-tag-picker-count",
+            text: option.isNew ? t("tagPicker.new") : String(option.count),
+          });
+          row.addEventListener("mousedown", (evt) => evt.preventDefault());
+          row.addEventListener("mouseenter", () => {
+            active = index;
+            syncActive();
+          });
+          row.addEventListener("click", () => choose(option));
+          rows.push(row);
+        });
+
+        syncActive();
+      };
+
+      input.addEventListener("input", () => {
+        active = 0;
+        render();
+      });
+      input.addEventListener("keydown", (evt) => {
+        if (!rows.length) return;
+        if (evt.key === "ArrowDown") {
+          evt.preventDefault();
+          active = Math.min(active + 1, rows.length - 1);
+          syncActive();
+        } else if (evt.key === "ArrowUp") {
+          evt.preventDefault();
+          active = Math.max(active - 1, 0);
+          syncActive();
+        } else if (evt.key === "Enter") {
+          evt.preventDefault();
+          choose(current[active]);
+        }
+      });
+
+      render();
+      window.setTimeout(() => input.focus(), 0);
+    },
+  });
 }
