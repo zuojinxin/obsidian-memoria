@@ -8449,6 +8449,20 @@ body.sc-style-context-background-image
   padding: 0;
 }
 
+/* 主页输入框里的 # 是标签触发符，不按 Markdown 标题放大。
+ * 原生 CM6 会把孤立的 # 解析成 H1（约 22.6px，并带 transition），
+ * 输入时看起来像 # 突然“长大”。这里把输入框内的标题渲染压平，
+ * 保存后的卡片正文仍按 Markdown 正常渲染。 */
+.memoria-input.memoria-live-editor .cm-line[class*="HyperMD-header"],
+.memoria-input.memoria-live-editor [class*="cm-header"] {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  font-size: inherit !important;
+  font-weight: inherit !important;
+  line-height: inherit !important;
+  transition: none !important;
+}
+
 .memoria-live-placeholder {
   position: absolute;
   top: 0;
