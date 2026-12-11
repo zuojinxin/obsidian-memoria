@@ -15,7 +15,6 @@ import {
 import { Memo, MemoDue, MemoriaSettings, PIN_TAG, RESERVED_TAGS, STAR_TAG, VIEW_TYPE_MEMORIA } from "./types";
 import { MemoStore } from "./store";
 import { extractTags, stripMemoTags } from "./parser";
-import { TagSuggest } from "./tag-suggest";
 import { extractImages, renderImageGrid, openLightbox, renderEditorImageStrip, bindInlineImageZoom } from "./image-grid";
 import { renderCalendar } from "./calendar";
 import { parseSearchQuery, matchesQuery, SearchQuery, EMPTY_QUERY } from "./search";
@@ -149,7 +148,6 @@ export class MemoriaView extends ItemView {
   /** v1.1.14: 改为按 settings.pageSize 初始化，不再硬编码 50 */
   private pageLimit: number;
   private tagsExpanded = false;
-  private tagSuggest: TagSuggest | null = null;
   /** 侧栏顶部视图：热力图 / 月历 / 宠物（v2.1.0 新增 buddy）
    *  v2.0.20: 初始值从 settings.defaultOverviewMode 读（老用户默认 heatmap 不变）
    *  在 constructor 里设置实际初值，这里只给类型 */
@@ -305,10 +303,6 @@ export class MemoriaView extends ItemView {
     this.disposeImagePicker();
     if (this.unsubscribe) this.unsubscribe();
     if (this.boardsUnsub) this.boardsUnsub();
-    if (this.tagSuggest) {
-      this.tagSuggest.destroy();
-      this.tagSuggest = null;
-    }
     this.childComponent.unload();
   }
 
@@ -745,8 +739,10 @@ export class MemoriaView extends ItemView {
     this.inputEl.addEventListener("blur", () => {
       inputCard.removeClass("is-focused");
     });
-    // 标签联想
-    this.tagSuggest = new TagSuggest(this.app, this.inputEl);
+    // 标签联想交给 Obsidian 原生 EditorSuggest。
+    //   LiveMarkdownInput 内部是真正的 CM6 MarkdownEditor，输入 # 时原生
+    //   建议框已经会在光标处弹出。这里不要再挂 Memoria 自己的 TagSuggest，
+    //   否则会同时出现两个候选框，且两套键盘选择逻辑会互相抢占 Enter。
     this.inputEl.addEventListener("keydown", (e) => {
       // v2.0.16: 发送快捷键按 sendHotkey 配置决定，含 IME 保护。
       //   前面 contentEl 的 capture 监听已经响应过了；这里是 bubble 阶段兜底
