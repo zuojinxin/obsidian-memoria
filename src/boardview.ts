@@ -1448,9 +1448,11 @@ export class MemoriaBoardView extends ItemView {
     const insertAtCursor = (text: string) => {
       const start = input.selectionStart ?? input.value.length;
       const end = input.selectionEnd ?? start;
+      // 同主页输入框：先聚焦，原生标签候选框才会锚在光标处。
+      input.focus();
+      input.setSelectionRange(start, end);
       input.replaceRange(start, end, text);
       autosizeQuickAdd();
-      input.focus();
     };
     const insertList = (prefix: string, ordered: boolean) => {
       const start = input.selectionStart ?? input.value.length;
@@ -3111,10 +3113,12 @@ class CardEditorModal extends Modal {
       const start = editor.selectionStart ?? editor.value.length;
       const end = editor.selectionEnd ?? editor.value.length;
       const selected = editor.value.slice(start, end);
+      // 同主页输入框：先聚焦，标签候选框才不会锚到工具栏按钮上。
+      editor.focus();
+      editor.setSelectionRange(start, end);
       editor.replaceRange(start, end, start === end ? text : text + selected);
       syncFromEditor();
       autosize();
-      editor.focus();
     };
 
     const insertList = (prefix: string, ordered: boolean) => {

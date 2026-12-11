@@ -1025,6 +1025,10 @@ export class MemoriaView extends ItemView {
     const el = this.inputEl;
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? el.value.length;
+    // 先聚焦输入框再插入。原生 EditorSuggest 依赖当前焦点和光标坐标，
+    // 如果先插入、后 focus，# 候选框会锚在工具栏按钮附近而不是输入框光标处。
+    el.focus();
+    el.setSelectionRange(start, end);
     if (start !== end) {
       // 有选区：把选中文本保留下来（插在 text 后面），不丢失用户内容
       // v2.1.0-iter8: 用 replaceTextareaRange 保留 undo stack（修 Ctrl+Z 失效）
@@ -1033,7 +1037,6 @@ export class MemoriaView extends ItemView {
     } else {
       replaceTextareaRange(el, start, end, text);
     }
-    el.focus();
     // v1.1.8: 插入内容后也要重新算一次高度
     this.autoResizeInput();
     // v2.0.13: 同步保存草稿（之前只在主 input 监听器里保存，按钮触发的修改没保存到草稿）
