@@ -1801,6 +1801,78 @@
   text-overflow: ellipsis;
 }
 
+/* ================== 原生标签候选框（仅 Memoria 输入框） ==================
+ * 原生 .suggestion-container 是 15px 字号、31px 行高的通用面板，
+ * 在 Memoria 的紧凑输入框旁边显得过重。这里只给带作用域类的容器换一套
+ * 更轻的尺寸和配色，不影响 Obsidian 其他编辑器。
+ */
+.suggestion-container.memoria-tag-suggestion {
+  min-width: 112px;
+  max-width: 220px;
+  padding: 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-primary);
+  box-shadow:
+    0 6px 24px rgba(0, 0, 0, 0.1),
+    0 1px 2px rgba(0, 0, 0, 0.04);
+  overflow: hidden;
+}
+
+.memoria-tag-suggestion .suggestion {
+  max-height: 210px;
+  padding: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.memoria-tag-suggestion .suggestion-item {
+  position: relative;
+  display: block;
+  min-height: 0;
+  height: auto;
+  margin: 0 0 1px;
+  padding: 4px 9px 4px 22px;
+  border-radius: 5px;
+  color: var(--text-normal);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.memoria-tag-suggestion .suggestion-item::before {
+  content: "#";
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  transform: translateY(-50%);
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.memoria-tag-suggestion .suggestion-item:hover:not(.is-selected) {
+  background: var(--background-modifier-hover);
+}
+
+.memoria-tag-suggestion .suggestion-item.is-selected {
+  background: color-mix(
+    in srgb,
+    var(--interactive-accent) 12%,
+    transparent
+  );
+  color: var(--interactive-accent);
+}
+
+.memoria-tag-suggestion .suggestion-item.is-selected::before {
+  color: currentColor;
+  opacity: 0.72;
+}
+
 /* ========== Callout 与卡片协调 ========== */
 .memoria-card-body .callout {
   margin: 0.5em 0;

@@ -148,6 +148,8 @@ export class MemoriaView extends ItemView {
   /** v1.1.14: 改为按 settings.pageSize 初始化，不再硬编码 50 */
   private pageLimit: number;
   private tagsExpanded = false;
+  /** 给 Obsidian 原生标签候选框加 Memoria 样式的作用域类。 */
+  private nativeSuggestObserver: MutationObserver | null = null;
   /** 侧栏顶部视图：热力图 / 月历 / 宠物（v2.1.0 新增 buddy）
    *  v2.0.20: 初始值从 settings.defaultOverviewMode 读（老用户默认 heatmap 不变）
    *  在 constructor 里设置实际初值，这里只给类型 */
@@ -303,6 +305,8 @@ export class MemoriaView extends ItemView {
     this.disposeImagePicker();
     if (this.unsubscribe) this.unsubscribe();
     if (this.boardsUnsub) this.boardsUnsub();
+    this.nativeSuggestObserver?.disconnect();
+    this.nativeSuggestObserver = null;
     this.childComponent.unload();
   }
 
@@ -743,6 +747,7 @@ export class MemoriaView extends ItemView {
     //   LiveMarkdownInput 内部是真正的 CM6 MarkdownEditor，输入 # 时原生
     //   建议框已经会在光标处弹出。这里不要再挂 Memoria 自己的 TagSuggest，
     //   否则会同时出现两个候选框，且两套键盘选择逻辑会互相抢占 Enter。
+    this.observeNativeTagSuggestions();
     this.inputEl.addEventListener("keydown", (e) => {
       // v2.0.16: 发送快捷键按 sendHotkey 配置决定，含 IME 保护。
       //   前面 contentEl 的 capture 监听已经响应过了；这里是 bubble 阶段兜底
@@ -973,6 +978,41 @@ export class MemoriaView extends ItemView {
       void this.submitMemo();
     });
     this.updateInputDueUi();
+  }
+
+  /** 原生标签候选框出现时，只给它挂 Memoria 的样式类。
+   *  不直接改全局 .suggestion-container，避免影响 Obsidian 其他编辑器的补全。 */
+  private observeNativeTagSuggestions(): void {
+    this.nativeSuggestObserver?.disconnect();
+    this.nativeSuggestObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        for (const node of Array.from(mutation.addedNodes)) {
+          if (!(node instanceof HTMLElement)) continue;
+          const containers = node.matches(".suggestion-container")
+            ? [node]
+            : Array.from(node.querySelectorAll(".suggestion-container"));
+          for (const container of containers) {
+            container.classList.toggle(
+              "memoria-tag-suggestion",
+              this.isTagSuggestionContext()
+            );
+          }
+        }
+      }
+    });
+    this.nativeSuggestObserver.observe(document.body, { childList: true });
+  }
+
+  /** 仅当焦点在 Memoria 输入框内，且光标前是未闭合的 #标签 时返回 true。 */
+  private isTagSuggestionContext(): boolean {
+    const input = this.inputEl;
+    const active = document.activeElement;
+    if (!input || !active || !input.contains(active)) return false;
+    const caret = input.selectionStart ?? 0;
+    const before = input.value.slice(0, caret);
+    return /(?:^|[\s\n\r,，。.!?！？（(])#([A-Za-z0-9_\u4e00-\u9fff/]*)$/.test(
+      before
+    );
   }
 
   /** 在光标处插入文本。
