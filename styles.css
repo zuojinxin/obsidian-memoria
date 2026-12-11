@@ -1873,6 +1873,63 @@
   opacity: 0.72;
 }
 
+/* ================== 标签选择器（工具栏“选择标签”） ================== */
+.prompt.memoria-tag-picker-modal {
+  width: min(480px, 92vw);
+}
+
+.prompt.memoria-tag-picker-modal .prompt-results {
+  max-height: min(52vh, 420px);
+}
+
+.memoria-tag-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.memoria-tag-picker-hash {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.memoria-tag-picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  color: var(--text-normal);
+}
+
+.memoria-tag-picker-meta {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-faint);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.memoria-tag-picker-item.is-new .memoria-tag-picker-name {
+  color: var(--text-accent);
+}
+
+.memoria-tag-picker-item.is-new .memoria-tag-picker-meta {
+  color: var(--text-accent);
+  background: color-mix(
+    in srgb,
+    var(--interactive-accent) 12%,
+    transparent
+  );
+}
+
 /* ========== Callout 与卡片协调 ========== */
 .memoria-card-body .callout {
   margin: 0.5em 0;

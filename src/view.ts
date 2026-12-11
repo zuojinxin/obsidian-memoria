@@ -65,6 +65,7 @@ import {
   WrapHandler,
 } from "./textarea-utils";
 import { LiveMarkdownInput } from "./live-editor";
+import { TagPickerModal, TagOption } from "./tag-picker";
 
 interface Filter {
   tag: string | null;
@@ -877,10 +878,10 @@ export class MemoriaView extends ItemView {
 
     const addTagBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
-      attr: { "aria-label": t("toolbar.insertTag") },
+      attr: { "aria-label": t("toolbar.pickTag"), title: t("toolbar.pickTag") },
     });
-    setIcon(addTagBtn, "hash");
-    addTagBtn.addEventListener("click", () => this.insertAtCursor("#"));
+    setIcon(addTagBtn, "tags");
+    addTagBtn.addEventListener("click", () => this.openTagPicker());
 
     const addImageBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
@@ -1013,6 +1014,38 @@ export class MemoriaView extends ItemView {
     return /(?:^|[\s\n\r,，。.!?！？（(])#([A-Za-z0-9_\u4e00-\u9fff/]*)$/.test(
       before
     );
+  }
+
+  /** 工具栏「选择标签」：搜索全部标签并直接插入，解决标签多到记不住的问题。 */
+  private openTagPicker(): void {
+    const tags = this.collectTagOptions();
+    if (!tags.length) {
+      // 还没有任何标签时退回输入 #，用户可以直接创建第一个标签
+      this.insertAtCursor("#");
+      return;
+    }
+    new TagPickerModal(this.app, tags, (tag) => {
+      this.insertAtCursor(`#${tag} `);
+    }).open();
+  }
+
+  private collectTagOptions(): TagOption[] {
+    const counts = new Map<string, number>();
+    const lastUsed = new Map<string, number>();
+    for (const memo of this.store.getAll()) {
+      const time = memo.datetime.getTime();
+      for (const tag of memo.tags) {
+        if (RESERVED_TAGS.has(tag)) continue;
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        if (time > (lastUsed.get(tag) ?? 0)) lastUsed.set(tag, time);
+      }
+    }
+
+    return [...counts.entries()].map(([tag, count]) => ({
+      tag,
+      count,
+      lastUsed: lastUsed.get(tag) ?? 0,
+    }));
   }
 
   /** 在光标处插入文本。
